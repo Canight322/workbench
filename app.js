@@ -979,7 +979,7 @@ function openMeetingDetail(m) {
     </div>
     <div class="d-body">
     ${m.summary ? `<div class="d-summary">${esc(m.summary)}</div>` : ''}
-    ${sec('讨论要点', text(m.points))}
+    ${sec('讨论要点', m.points ? `<div class="md">${renderMeetingPoints(m.points)}</div>` : '')}
     ${sec('结论', text(m.conclusion))}
     <div class="d-sec"><h4><i></i>我的待办<button class="h4-btn" data-act="meet-todo-new" data-id="${m.id}" title="挂到这场会议下，创建时间记为会议结束时间">${ICON.plus}新建</button></h4>
       <form class="d-add" id="meetTodoForm" data-id="${m.id}" autocomplete="off" hidden>${ICON.plus}<input name="text" placeholder="标题：内容，回车保存，Esc 取消"></form>${mine.map(t => `<div class="d-todo" data-act="goto-task" data-id="${t.id}" title="跳到看板">
@@ -1005,6 +1005,54 @@ function mdInline(s, boldLabel) {
   if (boldLabel) h = h.replace(/^([^：:<>。，,]{1,18}?)([：:])(?=\s*\S)/, '<b>$1$2</b>');
   return h;
 }
+// 仅会议详情的讨论要点支持表格，其他 Markdown 区域沿用原显示方式。
+function renderMeetingPoints(src) {
+  const lines = String(src || '').replace(/\r/g, '').split('\n');
+  const cells = line => {
+    const result = [];
+    let cell = '', code = '';
+    const s = line.trim();
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\' && i + 1 < s.length) {
+        cell += s[i + 1] === '|' ? s[++i] : s[i] + s[++i];
+      } else if (s[i] === '`') {
+        const ticks = s.slice(i).match(/^`+/)[0];
+        if (!code) code = ticks;
+        else if (code === ticks) code = '';
+        cell += ticks;
+        i += ticks.length - 1;
+      } else if (s[i] === '|' && !code) {
+        result.push(cell.trim()); cell = '';
+      } else cell += s[i];
+    }
+    result.push(cell.trim());
+    if (s.startsWith('|')) result.shift();
+    if (s.endsWith('|') && result.at(-1) === '') result.pop();
+    return result;
+  };
+  const html = [];
+  let plain = [];
+  const flush = () => { if (plain.length) html.push(renderMd(plain.join('\n'))); plain = []; };
+  for (let i = 0; i < lines.length; i++) {
+    const head = cells(lines[i]);
+    const rule = i + 1 < lines.length ? cells(lines[i + 1]) : [];
+    if (head.length < 2 || rule.length !== head.length || !rule.every(c => /^:?-{3,}:?$/.test(c))) {
+      plain.push(lines[i]); continue;
+    }
+    flush();
+    const align = rule.map(c => c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left');
+    const row = (values, tag) => `<tr>${head.map((_, j) => `<${tag}${tag === 'th' ? ' scope="col"' : ''} style="text-align:${align[j]}">${mdInline(values[j] || '')}</${tag}>`).join('')}</tr>`;
+    const rows = [];
+    i++;
+    while (i + 1 < lines.length && lines[i + 1].trim() && cells(lines[i + 1]).length > 1) {
+      rows.push(row(cells(lines[++i]), 'td'));
+    }
+    html.push(`<div class="points-table-wrap" tabindex="0" role="region" aria-label="讨论要点表格"><table class="points-table"><thead>${row(head, 'th')}</thead><tbody>${rows.join('')}</tbody></table></div>`);
+  }
+  flush();
+  return html.join('');
+}
+
 function renderMd(src) {
   const items = String(src || '').replace(/\r/g, '').split('\n').map(line => {
     if (!line.trim()) return { kind: 'gap' };

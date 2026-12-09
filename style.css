@@ -493,6 +493,12 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; line-height
 .md-h { margin: 8px 0 2px; font-weight: 600; }
 .md-gap { height: 8px; }
 .md code { padding: 0 4px; border-radius: 4px; background: var(--hover); font-family: var(--mono); font-size: 12.5px; }
+.points-table-wrap { max-width: 100%; overflow-x: auto; margin: 6px 0; border: 1px solid var(--line); border-radius: 6px; }
+.points-table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 20px; }
+.points-table th, .points-table td { min-width: 80px; padding: 4px 8px; vertical-align: top; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.points-table th { background: var(--side); font-weight: 600; }
+.points-table th:last-child, .points-table td:last-child { border-right: 0; }
+.points-table tbody tr:last-child td { border-bottom: 0; }
 .d-todo { display: flex; align-items: center; gap: 8px; padding: 5px 8px; margin: 0 -8px; border-radius: 7px; font-size: 14px; line-height: 21px; cursor: pointer; }
 .d-todo:hover { background: var(--hover); }
 .d-todo-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
