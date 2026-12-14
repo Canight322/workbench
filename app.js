@@ -91,7 +91,7 @@ function docKindOf(name) {
   return 'other';
 }
 const STATUS = { todo: '未完成', doing: '进行中', done: '已完成' };
-const COLLECTIONS = ['projects', 'tasks', 'meetings'];
+const COLLECTIONS = ['projects', 'tasks', 'meetings', 'needs'];
 
 // 每条记录都带 u（最后修改时间），删除只打 deletedAt 标记，多端合并时逐条取较新的版本
 // 项目名属于个人数据，不写在公开代码里，只保存在本地和私有数据仓库中
@@ -99,7 +99,7 @@ function blank() {
   return {
     projects: [],
     tasks: [],
-    meetings: [],
+    meetings: [], needs: [],
     updatedAt: 0,
   };
 }
@@ -396,7 +396,239 @@ function removeTask(t) {
 }
 
 /* ========== 渲染 ========== */
+/* ========== 需求池 ========== */
+const pool = { filter: 'all', source: '', query: '', open: '', shots: [] };
+function parseNeed(raw) {
+  const text = raw.trim();
+  const suffix = text.match(/\s+(p[012])$/i);
+  const body = suffix ? text.slice(0, suffix.index) : text;
+  const colon = body.search(/[:：]/);
+  return {
+    title: (colon < 0 ? body : body.slice(0, colon)).trim(),
+    detail: colon < 0 ? '' : body.slice(colon + 1).trim(),
+    priority: suffix ? suffix[1].toUpperCase() : '',
+  };
+}
+const matchesNeed = (n, q) => [n.title, n.detail, n.source].join(' ').toLowerCase().includes(q);
+function needSourceLink(source) {
+  const link = safeLink(source);
+  return link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(link)} ↗</a>` : esc(source);
+}
+function needPriorityTag(priority) {
+  const color = { P0: 'red', P1: 'orange', P2: 'blue' }[priority];
+  return color ? `<span class="tag ${color}">${esc(priority)}</span>` : '';
+}
+function resetNeedFilters() {
+  Object.assign(pool, { query: '', source: '', filter: 'all' });
+}
+function openNeed(n) {
+  pool.open = n?.id || '';
+  pool.shots = [...(n?.shots || [])];
+}
+function openNeedDetail(n) {
+  openNeed(n);
+  const date = parseYmd(n.date);
+  openDialog(`<div class="detail need-detail" tabindex="-1" autofocus>
+    <div class="d-head">
+      <div class="d-main"><div class="d-title">${esc(n.title)}</div>
+        <div class="d-sub"><span class="d-when">${mdSlash(date)} 周${WEEK[date.getDay()]}</span>
+          ${projectTag(n.project)}
+          ${needPriorityTag(n.priority)}
+        </div>
+      </div>
+      <div class="meet-acts"><button class="ib" data-act="need-edit" data-id="${esc(n.id)}" title="编辑（删除也在里面）" aria-label="编辑">${ICON.edit}</button></div>
+    </div>
+    <div class="d-body">
+      ${n.detail ? `<div class="d-sec"><h4><i></i>需求描述</h4><div class="md">${renderMd(n.detail)}</div></div>` : ''}
+      ${n.source ? `<div class="d-sec"><h4><i></i>需求来源</h4><div class="md">${needSourceLink(n.source)}</div></div>` : ''}
+      ${n.shots?.length ? '<div class="d-sec"><h4><i></i>截图</h4><div class="need-shots"></div></div>' : ''}
+      ${n.detail || n.source || n.shots?.length ? '' : '<p class="d-empty">点右上角的编辑图标补充需求信息</p>'}
+    </div>
+  </div>`, null, 'detail-dlg');
+  dlg.onclick = e => { if (e.target === dlg) dlg.close(); };
+  drawNeedShots();
+}
+
+function editNeed(n) {
+  openNeed(n);
+  openDialog(`<form class="need-edit">
+    <h3>编辑需求</h3>
+    <label>需求名称<input class="field" name="title" required value="${esc(n.title)}"></label>
+    <label>需求来源<input class="field" name="source" placeholder="人名、渠道或链接" value="${esc(n.source)}"></label>
+    <div class="grid3">
+      <label>日期<input class="field" type="date" name="date" value="${esc(n.date || today())}" required></label>
+      <label>关联项目<select class="field" name="project">${projectOptions(n.project)}</select></label>
+      <label>优先级<select class="field" name="priority"><option value="">未评审</option>
+        ${['P0','P1','P2'].map(p => `<option ${n.priority === p ? 'selected' : ''}>${p}</option>`).join('')}</select></label>
+    </div>
+    <label><span>需求描述 <span class="hint-inline">可以直接粘贴截图</span></span>
+      <textarea class="field" name="detail">${esc(n.detail)}</textarea></label>
+    <div class="need-shots"></div>
+    <div><button type="button" id="addShot" class="btn sm">＋ 添加截图</button><input hidden type="file" accept="image/png,image/jpeg,image/webp" multiple></div>
+    <div class="acts">
+      <button type="button" class="btn danger left" data-act="need-delete">删除</button>
+      <button type="button" class="btn" data-close>取消</button>
+      <button class="btn primary">保存</button>
+    </div></form>`, fd => {
+    if (pendingShots.has(pool.shots)) return false;
+    const fields = Object.fromEntries(fd);
+    fields.title = fields.title.trim();
+    fields.source = fields.source.trim();
+    if (!fields.title) { $('#dlg [name=title]').value=''; $('#dlg [name=title]').reportValidity();return false; }
+    const current = db.needs.find(x => x.id === n.id);
+    if (!current || current.deletedAt) return toast('该需求已删除');
+    patch(current, { ...fields, shots: pool.shots });
+  });
+  const picker = $('#dlg input[type=file]');
+  $('#addShot').onclick = () => picker.click();
+  picker.onchange = () => { addNeedShots([...picker.files]); picker.value = ''; };
+  dlg.onpaste = e => {
+    if (!e.clipboardData?.files.length) return;
+    e.preventDefault();
+    addNeedShots([...e.clipboardData.files]);
+  };
+  drawNeedShots();
+}
+function needRow(n) {
+  return `<div id="need-${esc(n.id)}">
+    <div class="need-row" data-act="need-open" data-id="${esc(n.id)}">
+      <button aria-haspopup="dialog"><strong>${esc(n.title)}</strong></button>
+      <div class="need-priority">${needPriorityTag(n.priority)}</div>
+      <div>${needSourceLink(n.source)}</div>
+      <div>${projectTag(n.project)}</div>
+      <time datetime="${esc(n.date)}">${esc(n.date.replaceAll('-', '/'))}</time>
+    </div></div>`;
+}
+function viewNeeds() {
+  const records = db.needs.filter(n => !n.deletedAt && inScope(n));
+  const sources = [...new Set(records.map(n => n.source).filter(Boolean))];
+  if (!sources.includes(pool.source)) pool.source = '';
+  return `<form class="panel composer" id="needAdd" autocomplete="off">
+    <div class="composer-row">${ICON.plus}<input class="composer-input" name="raw" id="needInput" required aria-label="快速录入需求" placeholder="输入需求名称：需求详情 P0，回车保存">
+    <button class="btn">添加</button></div></form>
+    <div class="panel filters need-filters">
+      <label class="search">${ICON.search}<input type="search" aria-label="搜索需求" id="needSearch" placeholder="搜索需求名称、描述、来源…" value="${esc(pool.query)}"></label>
+      <select id="needSource" class="field" aria-label="按来源筛选"><option value="">全部来源</option>
+        ${sources.map(s => `<option value="${esc(s)}" ${pool.source === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+      <div class="seg">${['all','','P0','P1','P2'].map(p => `<button class="${pool.filter === p ? 'active' : ''}" data-act="need-filter" data-id="${p}" aria-pressed="${pool.filter === p}">${p === 'all' ? '全部' : p || '未评审'}</button>`).join('')}</div>
+      <button type="button" class="btn sm" id="needClear" hidden>清除筛选</button>
+    </div>
+    <p class="list-meta">共 <span class="mono" id="needCount"></span> 条需求</p>
+    <div class="panel need-list">
+      <div class="need-row need-head"><span>需求名称</span><span class="need-priority">优先级</span><span>需求来源</span><span>项目</span><span>日期 ↓</span></div>
+      ${records.sort((a,b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt).map(needRow).join('')}
+      <div class="empty" id="needEmpty">${records.length ? '没有匹配的需求' : '输入一条需求，按回车收集'}</div>
+    </div>`;
+}
+function filterNeeds() {
+  let count = 0;
+  const q = pool.query.trim().toLowerCase();
+  for (const n of db.needs) {
+    const row = document.getElementById('need-' + n.id);
+    if (!row) continue;
+    row.hidden = (pool.filter !== 'all' && pool.filter !== n.priority) ||
+      (pool.source && pool.source !== n.source) || !matchesNeed(n, q);
+    if (!row.hidden) count++;
+  }
+  $('#needClear').hidden = !q && !pool.source && pool.filter === 'all';
+  $('#needCount').textContent = count;
+  $('#needEmpty').hidden = !!count;
+}
+function bindNeeds() {
+  filterNeeds();
+  $('#needClear').onclick = () => { resetNeedFilters(); render(); };
+  $('#needSearch').oninput = e => { pool.query = e.target.value; filterNeeds(); };
+  $('#needSource').onchange = e => { pool.source = e.target.value; filterNeeds(); };
+  $('#needAdd').onsubmit = e => {
+    e.preventDefault();
+    const input = $('#needInput'), fields = parseNeed(input.value);
+    if (!fields.title) return toast('请填写需求名称');
+    db.needs.push({ id: uid(), ...fields, source: '', project: ui.project === 'all' ? '' : ui.project,
+      date: today(), createdAt: now(), u: now(), shots: [] });
+    input.value = '';
+    resetNeedFilters();
+    commit();
+    $('#needInput').focus();
+  };
+}
+
+// 截图单独存放，避免撑大 localStorage 和同步 JSON。
+const shotPath = id => 'needs/' + id;
+const pendingShots = new WeakMap();
+async function addNeedShots(files) {
+  const shots = pool.shots;
+  const save = $('#dlg .need-edit .primary');
+  save.disabled = true;
+  pendingShots.set(shots, (pendingShots.get(shots) || 0) + 1);
+  try {
+    for (const file of files) {
+      if (!/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 10 * 1024 ** 2) {
+        toast('请选择 10 MB 以内的 PNG、JPEG 或 WebP 截图'); continue;
+      }
+      const id = uid() + '.' + file.type.split('/')[1];
+      await idb('readwrite', s => s.put(file, shotPath(id)));
+      shots.push(id);
+    }
+    if (shots === pool.shots) drawNeedShots();
+  } catch { toast('截图保存失败，请检查浏览器存储空间'); }
+  finally {
+    const left = pendingShots.get(shots) - 1;
+    if (left) pendingShots.set(shots, left);
+    else { pendingShots.delete(shots); save.disabled = false; }
+  }
+}
+async function drawNeedShots() {
+  const box = $('#dlg .need-shots');
+  if (!box) return;
+  box.replaceChildren();
+  const batch = Symbol();
+  box.batch = batch;
+  for (const id of [...pool.shots]) {
+    if (box.batch !== batch || !box.isConnected || !dlg.open) return;
+    const item = document.createElement('div');
+    item.innerHTML = '<span>读取截图中…</span>';
+    if (box.closest('form')) item.insertAdjacentHTML('beforeend', ` <button type="button" class="btn sm" data-act="need-remove" data-id="${esc(id)}">移除</button>`);
+    box.append(item);
+    try {
+      const path = shotPath(id);
+      let file = await idb('readonly', s => s.get(path));
+      if (!file && cfgReady()) {
+        const r = await gh('GET', null, path, true);
+        if (r.ok) {
+          file = await r.blob();
+          await idb('readwrite', s => s.put(file, path));
+        }
+      }
+      if (!file) throw Error();
+      const img = new Image();
+      img.onclick = () => img.classList.toggle('large');
+      img.alt = '需求截图，点击缩放';
+      img.onload = img.onerror = () => URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(file);
+      item.firstChild.replaceWith(img);
+    } catch { item.firstChild.textContent = '无法读取截图，请检查同步连接'; }
+  }
+}
+async function syncNeedShots(records, remote) {
+  const known = new Set((remote?.needs || []).flatMap(n => n.shots || []));
+  for (const n of records) {
+    if (n.deletedAt) continue;
+    for (const id of n.shots || []) {
+      if (known.has(id)) continue;
+      const path = shotPath(id);
+      const check = await gh('GET', null, path);
+      if (check.ok) continue;
+      if (check.status !== 404) throw Error(await ghError(check));
+      const file = await idb('readonly', s => s.get(path));
+      if (!file) throw Error('本机缺少需求截图');
+      const r = await gh('PUT', { message: 'workbench: screenshot', branch: cfg().branch || 'main', content: await fileB64(file) }, path);
+      if (!r.ok) throw Error(await ghError(r));
+    }
+  }
+}
+
 function render() {
+  $('.shortcut span').textContent = ui.tab === 'needs' ? '新建需求' : '新建任务';
   renderNav();
   renderHeader();
   renderStats();
@@ -411,13 +643,15 @@ function render() {
   setHTML('#calendar', viewCalendar());
   if (ui.tab === 'board') v.innerHTML = viewBoard();
   else if (ui.tab === 'docs') v.innerHTML = viewDocs();
+  else if (ui.tab === 'needs') { v.innerHTML = viewNeeds(); bindNeeds(); }
   else v.innerHTML = viewMeetings();
   for (const [f, n, val] of kept) { const el = $(`#${f} [name="${n}"]`); if (el) el.value = val; }
   if (focus) $(`#${focus[0]} [name="${focus[1]}"]`)?.focus();
 }
 
 function renderNav() {
-  const open = db.tasks.filter(t => !t.deletedAt && t.status !== 'done');
+  const open = ui.tab === 'needs' ? db.needs.filter(n => !n.deletedAt)
+    : db.tasks.filter(t => !t.deletedAt && t.status !== 'done');
   const cnt = id => open.filter(t => t.project === id).length;
   setHTML('#projectNav', `
     <button class="nav-item ${ui.project === 'all' ? 'active' : ''}" data-act="project" data-id="all">
@@ -1802,7 +2036,7 @@ function editProject(p) {
 
 /* ----- ⌘K 搜索 ----- */
 function openSearch() {
-  openDialog(`<label class="search">${ICON.search}<input id="sq" placeholder="搜索任务和会议…" autocomplete="off"></label><div class="results" id="sr"></div>`, null, 'search-dlg');
+  openDialog(`<label class="search">${ICON.search}<input id="sq" placeholder="搜索任务、会议和需求…" autocomplete="off"></label><div class="results" id="sr"></div>`, null, 'search-dlg');
   const input = $('#sq'), box = $('#sr');
   let sel = 0, hits = [];
   const draw = () => {
@@ -1811,7 +2045,9 @@ function openSearch() {
       .sort((a, b) => b.u - a.u).map(t => ({ kind: 'task', o: t, label: firstLine(t.text), tag: STATUS[t.status] }));
     const meets = db.meetings.filter(m => !m.deletedAt && (!q || [m.title, m.points, m.conclusion].join(' ').toLowerCase().includes(q)))
       .sort((a, b) => b.u - a.u).map(m => ({ kind: 'meet', o: m, label: m.title, tag: '会议 ' + mdSlash(parseYmd(m.date)) }));
-    hits = [...tasks, ...meets].slice(0, 30);
+    const needs = db.needs.filter(n => !n.deletedAt && matchesNeed(n, q))
+      .map(o => ({ kind: 'need', o, label: o.title, tag: '需求' }));
+    hits = [...tasks, ...meets, ...needs].sort((a, b) => b.o.u - a.o.u).slice(0, 30);
     sel = Math.min(sel, Math.max(0, hits.length - 1));
     box.innerHTML = hits.map((h, i) => `<button class="result ${i === sel ? 'sel' : ''}" data-i="${i}">
       <span class="tag ${h.kind === 'meet' ? 'purple' : ''}">${h.tag}</span><span class="t">${esc(h.label)}</span></button>`).join('')
@@ -1821,10 +2057,13 @@ function openSearch() {
     if (!h) return;
     dlg.close();
     if (h.kind === 'task') { ui.tab = 'board'; if (h.o.status === 'done') ui.doneOpen = true; }
-    else { ui.tab = 'meetings'; }
+    else if (h.kind === 'need') {
+      ui.tab = 'needs'; openNeedDetail(h.o);
+      resetNeedFilters();
+    } else { ui.tab = 'meetings'; }
     if (!inScope(h.o)) ui.project = 'all';
     saveUi(); render();
-    const el = document.getElementById((h.kind === 'task' ? 't-' : 'm-') + h.o.id);
+    const el = document.getElementById((h.kind === 'task' ? 't-' : h.kind === 'need' ? 'need-' : 'm-') + h.o.id);
     if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.classList.add('flash'); }
     else if (h.kind === 'task') openTaskDetail(h.o);
   };
@@ -1961,9 +2200,11 @@ async function doSync() {
       if (canon(merged) !== canon(db)) { db = merged; store(LS_DATA, db); render(); }
       if (remote && canon(merged) === canon(remote)) { ok = true; break; }
 
+      const content = b64enc(JSON.stringify(merged, null, 1));
+      await syncNeedShots(merged.needs, remote);
       const p = await gh('PUT', {
         message: `workbench: sync ${fmtTime(now())}`,
-        content: b64enc(JSON.stringify(merged, null, 1)),
+        content,
         branch: c.branch || 'main', ...(sha ? { sha } : {}),
       });
       if (p.ok) ok = true;
@@ -2025,6 +2266,25 @@ document.addEventListener('click', e => {
   // 复选框由 change 事件处理
   if (el.type === 'checkbox') return;
   switch (act) {
+    case 'need-filter': pool.filter = id; render(); break;
+    case 'need-open':
+      openNeedDetail(db.needs.find(n => n.id === id)); break;
+    case 'need-edit':
+      editNeed(db.needs.find(n => n.id === id)); break;
+    case 'need-remove': {
+      const i = pool.shots.indexOf(id);
+      if (i !== -1) pool.shots.splice(i, 1);
+      drawNeedShots();
+      break;
+    }
+    case 'need-delete': {
+      const n = db.needs.find(x => x.id === pool.open);
+      if (confirm('删除这条需求？')) {
+        dlg.close(); openNeed(null); patch(n, { deletedAt: now() });
+        toast('已删除需求', () => patch(db.needs.find(x => x.id === n.id), { deletedAt: null }));
+      }
+      break;
+    }
     case 'project-edit': e.stopPropagation(); editProject(projectOf(id)); break;
     case 'project': ui.project = id; saveUi(); render(); break;
     case 'project-add': editProject(null); break;
@@ -2183,7 +2443,7 @@ document.addEventListener('keydown', e => {
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === 'n' || e.key === 'N') {
     e.preventDefault();
-    const inp = $(ui.tab === 'meetings' ? '#meetInput' : ui.tab === 'docs' ? '#dq' : '#taskInput');
+    const inp = $(ui.tab === 'needs' ? '#needInput' : ui.tab === 'meetings' ? '#meetInput' : ui.tab === 'docs' ? '#dq' : '#taskInput');
     inp.scrollIntoView({ block: 'center' }); inp.focus();
   }
 });
@@ -2198,7 +2458,7 @@ setInterval(() => { if (!document.hidden && !sync.busy) doSync().then(() => runI
 let lastDay = today();
 setInterval(() => { if (today() !== lastDay) { lastDay = today(); render(); } }, 60000);
 // 其他标签页修改了本地数据
-window.addEventListener('storage', e => { if (e.key === LS_DATA) { db = load(LS_DATA, db); render(); } });
+window.addEventListener('storage', e => { if (e.key === LS_DATA) { db = load(LS_DATA, db); db.needs ||= []; render(); } });
 
 // 出错时给出提示，而不是留下空白页
 function showFatal(msg) {
