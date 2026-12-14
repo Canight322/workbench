@@ -632,6 +632,11 @@ button.doc-btn { cursor: pointer; }
 }
 
 /* 需求复盘 */
+#reviewSource:not([hidden]) { display: flex; align-items: center; gap: 8px; padding: 8px 0 2px; }
+#reviewSource .doc-btn { flex: none; }
+#reviewSource .ib { flex: none; margin-left: auto; }
+#reviewSource .source-name { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none; }
+#reviewSource .source-name:hover { color: var(--green); text-decoration: underline; }
 .review-card .meet-name, .review-sheet .d-title { overflow-wrap: anywhere; text-align: left; }
 .review-sheet .meet-acts { width: auto; }
 .r-info { display: grid; grid-template-columns: 72px minmax(0,1fr); align-items: center; gap: 6px; margin-top: 13px; color: var(--muted); font-size: 13px; }

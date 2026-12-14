@@ -656,25 +656,117 @@ function reviewList() {
         <div class="meet-acts">${docBtns(r.docs)}${r.docs.length ? '<span class="acts-sep"></span>' : ''}
           <button class="ib" data-act="review-meta" data-id="${esc(r.id)}" title="编辑名称、项目、文档和会议">${ICON.edit}</button>
         </div></div>`;
-    }).join('') || `<div class="panel empty">${reviewQuery ? '没有匹配的需求复盘' : '输入需求名称，开始第一篇复盘'}</div>`}</div>`;
+    }).join('') || `<div class="panel empty">${reviewQuery ? '没有匹配的需求复盘' : '粘贴 PRD 或输入需求名称，开始第一篇复盘'}</div>`}</div>`;
 }
 function viewReviews() {
   return `<form class="panel composer" id="reviewNew" autocomplete="off">
-    <div class="composer-row">${ICON.plus}<input class="composer-input" id="reviewTitle" name="title" required placeholder="输入需求名称，回车新建复盘">
-      <button class="btn">新建复盘</button></div></form>
+    <div class="composer-row">${ICON.plus}<input class="composer-input" id="reviewTitle" name="title" required placeholder="粘贴 PRD 或输入需求名称">
+      <button class="btn">新建复盘</button></div>
+    <div id="reviewSource" class="composer-more" aria-live="polite" hidden></div></form>
     <div class="panel filters"><label class="search">${ICON.search}<input id="reviewQ" type="search" value="${esc(reviewQuery)}" placeholder="搜索需求名称…"></label></div>
     <div id="reviewList">${reviewList()}</div>`;
 }
-function bindReviews() {
+// 仅清理需求名称，保留关联文档的原名和分享链接。
+function reviewName(name) {
+  return name.trim()
+    .replace(/【\s*prd\s*】|\[\s*prd\s*\]|[（(]\s*prd\s*[)）]|(?<![a-z])prd(?![a-z])/ig, ' ')
+    .replace(/^[\s\-—–|｜:：_·]+|[\s\-—–|｜:：_·]+$/g, '')
+    .replace(/([|｜:：_·-])\s+\1/g, '$1').replace(/\s+/g, ' ');
+}
+// 飞书同一份文档从不同入口复制时，分享参数和定位锚点可能不同。
+function prdKey(url) {
+  return url?.match(/^(https?:\/\/(?:[\w-]+\.)*(?:feishu\.cn|larksuite\.com)\/(?:docx?|wiki)\/[a-z0-9_-]+)\/?(?:[?#]|$)/i)?.[1] || url;
+}
+function parseReviewPrd(plain, html = '') {
+  const raw = plain.trim();
+  const urls = raw.match(/https?:\/\/[^\s)\]>）】"<>]+/gi) || [];
+  let label = '';
+  if (html) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    for (const a of template.content.querySelectorAll('a[href]')) {
+      const href = safeLink(a.getAttribute('href'));
+      if (!href) continue;
+      urls.push(href);
+      const text = a.textContent.trim();
+      if (text && !safeLink(text)) label ||= text;
+    }
+  }
+  if (!urls.length) return null;
+  if (new Set(urls.map(prdKey)).size > 1) return { error: '请一次粘贴一份 PRD' };
+  const url = urls[0], key = prdKey(url);
+  try { new URL(url); } catch { return { error: '请检查 PRD 链接' }; }
+  const md = raw.match(/^\[(.+)\]\(https?:\/\/\S+\)$/i);
+  let name = label || md?.[1] || raw.replace(url, '').replace(/^\s*[|｜]\s*|\s*[|｜]\s*$/g, '').trim();
+  if (!name) {
+    for (const owner of [...db.tasks, ...db.meetings, ...db.reviews]) {
+      if (owner.deletedAt) continue;
+      const known = owner.docs?.find(d => prdKey(d.url) === key && d.name && reviewName(d.name));
+      if (known) { name = known.name; break; }
+    }
+  }
+  return { kind: 'prd', url, name };
+}
+function bindReviews(pendingPrd) {
   $('#reviewQ').oninput = e => { reviewQuery = e.target.value; setHTML('#reviewList', reviewList()); };
-  $('#reviewNew').onsubmit = e => {
+  const form = $('#reviewNew'), input = $('#reviewTitle'), source = $('#reviewSource');
+  const hint = input.placeholder;
+  function attach(doc) {
+    form.prd = doc;
+    source.hidden = !doc;
+    input.placeholder = doc ? '请补充需求名称' : hint;
+    source.replaceChildren();
+    if (!doc) return;
+    source.innerHTML = docBtn(doc, ' sm') +
+      '<a class="source-name" target="_blank" rel="noopener"></a>' +
+      '<button type="button" class="ib" aria-label="移除 PRD" title="移除 PRD">' + ICON.x + '</button>';
+    const link = $('.source-name', source);
+    link.textContent = doc.name || doc.url;
+    link.href = link.title = doc.url;
+    $('button', source).onclick = () => { attach(null); input.focus(); };
+  }
+  attach(pendingPrd);
+  function openExisting(doc) {
+    const key = prdKey(doc.url);
+    const prev = db.reviews.find(r => !r.deletedAt && r.docs?.some(d => d.kind === 'prd' && prdKey(d.url) === key));
+    if (!prev) return false;
+    showReview(prev);
+    return true;
+  }
+  function accept(doc) {
+    if (doc.error) return toast(doc.error);
+    if (openExisting(doc)) return;
+    const selectedAll = input.selectionEnd - input.selectionStart === input.value.length;
+    const fallback = form.prd || selectedAll || findUrl(input.value) ? '' : input.value.trim();
+    input.value = reviewName(doc.name) || fallback;
+    attach(doc);
+    input.focus();
+  }
+  input.onpaste = e => {
+    const data = e.clipboardData, plain = data.getData('text/plain');
+    const parsed = parseReviewPrd(plain, data.getData('text/html'));
+    if (parsed) {
+      e.preventDefault();
+      accept(parsed);
+    } else if (/prd/i.test(plain) && input.selectionEnd - input.selectionStart === input.value.length) {
+      e.preventDefault();
+      input.value = reviewName(plain);
+    }
+  };
+  form.onsubmit = e => {
     e.preventDefault();
-    const title = $('#reviewTitle').value.trim();
+    const title = input.value.trim(), doc = form.prd;
     if (!title) return toast('请填写需求名称');
+    const parsed = parseReviewPrd(title);
+    if (parsed) return accept(parsed);
+    // 粘贴后到提交前，其他设备也可能已新建了同一份复盘。
+    if (doc && openExisting(doc)) return;
+    const docs = doc ? [{ ...doc, name: doc.name || title }] : [];
     const r = { id: uid(), title, project: ui.project === 'all' ? '' : ui.project,
-      docs: [], meetings: [], parties: {}, body: '', preview: '', shots: [], u: now() };
+      docs, meetings: [], parties: {}, body: '', preview: '', shots: [], u: now() };
     db.reviews.push(r);
-    $('#reviewTitle').value = ''; reviewQuery = '';
+    form.prd = null;
+    input.value = ''; reviewQuery = '';
     commit();
     showReview(r, true);
   };
@@ -900,6 +992,7 @@ function render() {
   const v = $('#view');
   if (!v) return;
   // 重绘时保留输入框里还没提交的内容和焦点
+  const pendingPrd = $('#reviewNew')?.prd;
   const kept = $$('#view form [name]').map(el => [el.form.id, el.name, el.value]);
   const af = document.activeElement;
   const focus = af?.form?.id && af.name && v.contains(af) ? [af.form.id, af.name] : null;
@@ -908,7 +1001,7 @@ function render() {
   if (ui.tab === 'board') v.innerHTML = viewBoard();
   else if (ui.tab === 'docs') v.innerHTML = viewDocs();
   else if (ui.tab === 'needs') { v.innerHTML = viewNeeds(); bindNeeds(); }
-  else if (ui.tab === 'reviews') { v.innerHTML = viewReviews(); bindReviews(); }
+  else if (ui.tab === 'reviews') { v.innerHTML = viewReviews(); bindReviews(pendingPrd); }
   else v.innerHTML = viewMeetings();
   for (const [f, n, val] of kept) { const el = $(`#${f} [name="${n}"]`); if (el) el.value = val; }
   if (focus) $(`#${focus[0]} [name="${focus[1]}"]`)?.focus();
