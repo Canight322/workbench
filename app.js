@@ -91,7 +91,7 @@ function docKindOf(name) {
   return 'other';
 }
 const STATUS = { todo: '未完成', doing: '进行中', done: '已完成' };
-const COLLECTIONS = ['projects', 'tasks', 'meetings', 'needs'];
+const COLLECTIONS = ['projects', 'tasks', 'meetings', 'needs', 'reviews'];
 
 // 每条记录都带 u（最后修改时间），删除只打 deletedAt 标记，多端合并时逐条取较新的版本
 // 项目名属于个人数据，不写在公开代码里，只保存在本地和私有数据仓库中
@@ -99,7 +99,7 @@ function blank() {
   return {
     projects: [],
     tasks: [],
-    meetings: [], needs: [],
+    meetings: [], needs: [], reviews: [],
     updatedAt: 0,
   };
 }
@@ -554,6 +554,21 @@ function bindNeeds() {
 
 // 截图单独存放，避免撑大 localStorage 和同步 JSON。
 const shotPath = id => 'needs/' + id;
+const reviewShotPath = id => 'reviews/' + id;
+
+async function readShot(path) {
+  let file = await idb('readonly', s => s.get(path));
+  if (!file && cfgReady()) {
+    const response = await gh('GET', null, path, true);
+    if (response.ok) {
+      file = await response.blob();
+      await idb('readwrite', s => s.put(file, path));
+    }
+  }
+  if (!file) throw Error('无法读取截图');
+  return file;
+}
+
 const pendingShots = new WeakMap();
 async function addNeedShots(files) {
   const shots = pool.shots;
@@ -590,16 +605,7 @@ async function drawNeedShots() {
     if (box.closest('form')) item.insertAdjacentHTML('beforeend', ` <button type="button" class="btn sm" data-act="need-remove" data-id="${esc(id)}">移除</button>`);
     box.append(item);
     try {
-      const path = shotPath(id);
-      let file = await idb('readonly', s => s.get(path));
-      if (!file && cfgReady()) {
-        const r = await gh('GET', null, path, true);
-        if (r.ok) {
-          file = await r.blob();
-          await idb('readwrite', s => s.put(file, path));
-        }
-      }
-      if (!file) throw Error();
+      const file = await readShot(shotPath(id));
       const img = new Image();
       img.onclick = () => img.classList.toggle('large');
       img.alt = '需求截图，点击缩放';
@@ -609,26 +615,284 @@ async function drawNeedShots() {
     } catch { item.firstChild.textContent = '无法读取截图，请检查同步连接'; }
   }
 }
-async function syncNeedShots(records, remote) {
-  const known = new Set((remote?.needs || []).flatMap(n => n.shots || []));
+async function syncShots(records, previous, pathFor) {
+  const known = new Set((previous || []).flatMap(n => n.shots || []));
   for (const n of records) {
     if (n.deletedAt) continue;
     for (const id of n.shots || []) {
       if (known.has(id)) continue;
-      const path = shotPath(id);
+      if (!/^[a-z0-9]+\.(png|webp|jpeg)$/.test(id)) throw Error('截图文件名无效');
+      const path = pathFor(id);
       const check = await gh('GET', null, path);
       if (check.ok) continue;
       if (check.status !== 404) throw Error(await ghError(check));
       const file = await idb('readonly', s => s.get(path));
-      if (!file) throw Error('本机缺少需求截图');
+      if (!file) throw Error('本机缺少截图');
       const r = await gh('PUT', { message: 'workbench: screenshot', branch: cfg().branch || 'main', content: await fileB64(file) }, path);
       if (!r.ok) throw Error(await ghError(r));
     }
   }
 }
 
+/* ========== 需求复盘 ========== */
+let reviewQuery = '';
+const findReview = id => db.reviews.find(r => r.id === id);
+
+const reviewMeetings = r => db.meetings.filter(m => !m.deletedAt && r.meetings.includes(m.id))
+  .sort((a, b) => a.date.localeCompare(b.date));
+function reviewList() {
+  const query = reviewQuery.trim().toLowerCase();
+  const items = db.reviews.filter(r => !r.deletedAt && inScope(r) && r.title.toLowerCase().includes(query))
+    .sort((a, b) => b.u - a.u);
+  return `<p class="list-meta">共 <span class="mono">${items.length}</span> 篇复盘　·　最近编辑 ↓</p>
+    <div class="meet-list">${items.map(r => {
+      const count = reviewMeetings(r).length;
+      return `<div class="card meet-card review-card" data-act="review-open" data-id="${esc(r.id)}">
+        <div class="card-main">
+          <div class="meet-head"><button class="meet-name">${esc(r.title)}</button>${projectTag(r.project)}</div>
+          <div class="meet-when">${fmtTime(r.u).replaceAll('-','/').slice(5)}${count ? '　·　' + count + ' 场会议' : ''}</div>
+          ${r.preview ? `<div class="meet-preview">${esc(r.preview)}</div>` : ''}
+        </div>
+        <div class="meet-acts">${docBtns(r.docs)}${r.docs.length ? '<span class="acts-sep"></span>' : ''}
+          <button class="ib" data-act="review-meta" data-id="${esc(r.id)}" title="编辑名称、项目、文档和会议">${ICON.edit}</button>
+        </div></div>`;
+    }).join('') || `<div class="panel empty">${reviewQuery ? '没有匹配的需求复盘' : '输入需求名称，开始第一篇复盘'}</div>`}</div>`;
+}
+function viewReviews() {
+  return `<form class="panel composer" id="reviewNew" autocomplete="off">
+    <div class="composer-row">${ICON.plus}<input class="composer-input" id="reviewTitle" name="title" required placeholder="输入需求名称，回车新建复盘">
+      <button class="btn">新建复盘</button></div></form>
+    <div class="panel filters"><label class="search">${ICON.search}<input id="reviewQ" type="search" value="${esc(reviewQuery)}" placeholder="搜索需求名称…"></label></div>
+    <div id="reviewList">${reviewList()}</div>`;
+}
+function bindReviews() {
+  $('#reviewQ').oninput = e => { reviewQuery = e.target.value; setHTML('#reviewList', reviewList()); };
+  $('#reviewNew').onsubmit = e => {
+    e.preventDefault();
+    const title = $('#reviewTitle').value.trim();
+    if (!title) return toast('请填写需求名称');
+    const r = { id: uid(), title, project: ui.project === 'all' ? '' : ui.project,
+      docs: [], meetings: [], parties: {}, body: '', preview: '', shots: [], u: now() };
+    db.reviews.push(r);
+    $('#reviewTitle').value = ''; reviewQuery = '';
+    commit();
+    showReview(r, true);
+  };
+}
+function isRequirementReview(m) {
+  return (m.type || '').includes('需求评审');
+}
+function meetingTypeTag(m) {
+  return `<span class="tag purple">${esc(m.type || '其他')}</span>`;
+}
+function reviewMeetingRow(m, r) {
+  const parties = isRequirementReview(m) && r.parties?.[m.id];
+  return `<button class="r-meeting" data-meeting="${esc(m.id)}">
+    <span class="mono">${mdSlash(parseYmd(m.date))}</span>
+    ${meetingTypeTag(m)}
+    <span class="r-m-title">${esc(m.title)}</span>
+    ${parties ? `<span class="r-parties" title="参与方">${esc(parties)}</span>` : ''}
+    ${ICON.right}</button>`;
+}
+function reviewMeetingOption(m, r) {
+  const linked = r.meetings.includes(m.id);
+  return `<div class="r-choice">
+    <label class="inline-check"><input type="checkbox" name="meetings" value="${esc(m.id)}" ${linked?'checked':''}>
+      <span class="mono">${mdSlash(parseYmd(m.date))}</span>
+      ${meetingTypeTag(m)}<span class="r-m-title">${esc(m.title)}</span></label>
+    ${isRequirementReview(m) ? `<label class="r-party" ${linked?'':'hidden'}>参与方<input class="field" name="party-${esc(m.id)}" value="${esc(r.parties?.[m.id] || '')}" placeholder="选填，如 UI、CRM、设计"></label>` : ''}
+    </div>`;
+}
+function reviewMeta(r, back = false) {
+  r = findReview(r.id);
+  if (!r || r.deletedAt) { dlg.close(); return toast('这篇复盘已被删除'); }
+  const others = db.meetings.filter(m => !m.deletedAt && !r.meetings.includes(m.id))
+    .sort((a, b) => b.date.localeCompare(a.date));
+  const options = [...reviewMeetings(r), ...others];
+  openDialog(`<form id="reviewMeta">
+    <h3>编辑复盘信息</h3>
+    <label>需求名称<input class="field" name="title" required value="${esc(r.title)}"></label>
+    <label>关联项目<select class="field" name="project">${projectOptions(r.project)}</select></label>
+    ${docsEdit(r.docs,'相关文档')}
+    <label>关联会议<input class="field" type="search" id="reviewMeetingQ" placeholder="搜索会议名称、类型或参与方，可多选"></label>
+    <div class="r-checks">${options.map(m=>reviewMeetingOption(m, r)).join('')}
+      <div class="hint" id="noMeeting" ${options.length?'hidden':''}>${options.length?'没有匹配的会议':'暂无会议'}</div></div>
+    <div class="acts"><button class="btn danger left" type="button" id="reviewRemove">删除</button>
+    <button class="btn" type="button" id="rCancel">取消</button><button class="btn primary">保存</button></div>
+    </form>`, f=>{
+    const title = f.get('title').trim();
+    if (!title) { $('#reviewMeta [name = title]').value = ''; $('#reviewMeta [name = title]').reportValidity(); return false; }
+    const docs = readDocs($('#reviewMeta'), title);
+    if (docs.length !== $$('#reviewMeta .doc-row').length) {
+      const field = $$('#reviewMeta [name = docUrl]').find(el => !safeLink(el.value));
+      field.setCustomValidity('请填写完整的网页链接，或移除此行'); field.reportValidity();
+      field.oninput = () => field.setCustomValidity('');
+      return false;
+    }
+    const meetings = f.getAll('meetings');
+    const parties = Object.fromEntries(meetings.map(id => [id, (f.get('party-'+id)||'').trim()]).filter(([,v]) => v));
+    const current = findReview(r.id);
+    if (!current || current.deletedAt) return toast('这篇复盘已被删除');
+    patch(current, { title, project: f.get('project'), docs, meetings, parties });
+    if (back) { showReview(current); return false; }
+  });
+  wireDocs($('#reviewMeta'));
+  $('.r-checks').onchange = e => {
+    if (e.target.name !== 'meetings') return;
+    const field = $('.r-party',e.target.closest('.r-choice'));
+    if (field) field.hidden = !e.target.checked;
+  };
+  $('#reviewMeetingQ').oninput = e => {
+    const q = e.target.value.trim().toLowerCase();
+    const rows = $$('.r-choice');
+    rows.forEach(row => {
+      const tags = $('.r-party input',row)?.value || '';
+      row.hidden = !($('.inline-check',row).textContent+' '+tags).toLowerCase().includes(q);
+    });
+    $('#noMeeting').hidden = rows.some(row => !row.hidden);
+  };
+  $('#rCancel').onclick = () => back ? showReview(r) : dlg.close();
+  $('#reviewRemove').onclick = () => {
+    if (!confirm('删除这篇复盘？')) return;
+    dlg.close();
+    patch(findReview(r.id), { deletedAt: now() });
+    toast('已删除复盘', () => patch(findReview(r.id), { deletedAt: null }));
+  };
+}
+// 只保留编辑器支持的格式，不保存剪贴板中的脚本、样式或外部图片。
+function reviewMarkup(root) {
+  return Array.from(root.childNodes,node => {
+    if (node.nodeType === 3) return esc(node.nodeValue);
+    if (node.nodeType !== 1) return '';
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'br') return '<br>';
+    if (tag === 'img' && /^[a-z0-9]+\.(png|jpeg|webp)$/.test(node.dataset.pic || '')) return `<img data-pic="${node.dataset.pic}" alt="复盘截图">`;
+    const inner = reviewMarkup(node);
+    if (['div', 'p', 'ul', 'ol', 'li', 'strong', 'b'].includes(tag)) return `<${tag}>${inner}</${tag}>`;
+    return inner;
+  }).join('');
+}
+function showReview(r, fresh = false) {
+  r = findReview(r.id);
+  if (!r || r.deletedAt) { dlg.close(); return toast('这篇复盘已被删除'); }
+  const meets = reviewMeetings(r);
+  openDialog(`<div class="detail review-sheet" tabindex="-1" autofocus>
+   <div class="d-head"><div class="d-main"><div class="d-title">${esc(r.title)}</div>
+     <div class="d-sub">${projectTag(r.project)}<span class="d-when">最近编辑 <span id="reviewTime">${fmtTime(r.u).replaceAll('-','/')}</span></span></div></div>
+     <div class="meet-acts"><button class="ib" id="rMeta" title="编辑名称、项目、文档和会议">${ICON.edit}</button>
+     <button class="ib" data-close title="关闭">${ICON.x}</button></div></div>
+    <div class="d-body">
+     <div class="r-info"><span>相关文档</span><div class="r-links">${docBtns(r.docs)}<button id="rDocs" class="add-doc">${ICON.plus}添加</button></div></div>
+     <div class="r-group"><div class="r-group-title">关联会议<button id="rMeet" class="add-doc">${ICON.plus}关联</button></div>
+       ${meets.map(m=>reviewMeetingRow(m, r)).join('')}</div>
+     <div class="r-writing">
+      <div class="r-bar"><button class="ib" data-cmd="bold" title="加粗（⌘ / Ctrl + B）"><b>B</b></button>
+       <button class="ib" data-cmd="insertUnorderedList" title="项目符号"><svg viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"/></svg></button>
+       <button class="ib" data-cmd="insertOrderedList" title="编号列表"><svg viewBox="0 0 24 24"><path d="M10 6h11M10 12h11M10 18h11M3 4h1v5M3 14q3-3 3 0l-3 4h3"/></svg></button>
+       <i class="acts-sep"></i><button class="ib" title="插入截图" id="rImage"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="M4 18l5-5 3 3 4-5 5 6"/></svg></button>
+       <input type="file" hidden id="rFile" accept="image/png,image/jpeg,image/webp">
+       <span id="rSaved" role="status">自动保存</span></div>
+      <div id="rBody" role="textbox" aria-label="复盘正文" aria-multiline="true" contenteditable="true" data-hint="写下刚才想到的事，也可以直接粘贴截图…"></div>
+     </div>
+    </div></div>`,null,'detail-dlg');
+  const body = $('#rBody'), state = $('#rSaved');
+  const template = document.createElement('template');
+  template.innerHTML = r.body;
+  body.innerHTML = reviewMarkup(template.content);
+  const loadPic = async img => {
+    try {
+      const blob = await readShot(reviewShotPath(img.dataset.pic));
+      img.src = URL.createObjectURL(blob);
+      img.onload = img.onerror = () => URL.revokeObjectURL(img.src);
+    } catch { img.alt = '截图读取失败'; }
+  };
+  $$('img',body).forEach(loadPic);
+  // 同步或其他标签页可能替换 db，写入时按 id 找回当前记录。
+  function save() {
+    const current = findReview(r.id);
+    if (!current || current.deletedAt) {
+      state.textContent = '复盘已被删除，请先复制正文';
+      return;
+    }
+    current.body = reviewMarkup(body);
+    current.shots = [...new Set($$('img[data-pic]', body).map(img => img.dataset.pic))];
+    current.preview = body.innerText.trim().split('\n')[0].slice(0, 160);
+    current.u = db.updatedAt = now();
+    try {
+      localStorage.setItem(LS_DATA, JSON.stringify(db));
+      state.textContent = '已保存到本机';
+    } catch {
+      state.textContent = '本机保存失败，请检查存储空间';
+    }
+    scheduleSync();
+    $('#reviewTime').textContent = fmtTime(current.u).replaceAll('-', '/');
+  }
+  // 关窗后再重排列表，以免逐字输入时重绘每张卡片。
+  dlg.addEventListener('close', () => {
+    if (ui.tab === 'reviews') setHTML('#reviewList', reviewList());
+  }, { once: true });
+  body.oninput = save;
+  body.onclick = e => {
+    if (e.target.tagName !== 'IMG') return;
+    const range = document.createRange();
+    range.setStartAfter(e.target);
+    range.collapse(true);
+    body.focus();
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  };
+  body.ondrop = e => e.preventDefault();
+  $$('.r-bar button').forEach(el => el.onmousedown = e => e.preventDefault());
+  $$('.r-bar [data-cmd]').forEach(el => el.onclick = () => {body.focus();document.execCommand(el.dataset.cmd);});
+  async function addPic(file) {
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) { state.textContent = '请选择 PNG、JPEG 或 WebP'; return; }
+    if (file.size > 10 * 1024 ** 2) { state.textContent = '请使用 10 MB 以内的截图'; return; }
+    const id = uid() + '.' + file.type.split('/')[1], sel = getSelection();
+    const range = sel.rangeCount && body.contains(sel.anchorNode) ? sel.getRangeAt(0).cloneRange() : null;
+    state.textContent = '正在保存截图…';
+    try {
+      await idb('readwrite', s => s.put(file, reviewShotPath(id)));
+      if (!body.isConnected || !dlg.open) return;
+      body.focus();
+      if (range) { sel.removeAllRanges(); sel.addRange(range); }
+      document.execCommand('insertHTML',false,`<img data-pic="${id}" alt="复盘截图"><br>`);
+      const img = $('img[data-pic = "'+id+'"]',body);
+      if (!img) throw Error('插入截图失败');
+      loadPic(img);
+      save();
+    } catch { state.textContent = '截图保存失败，请重试'; }
+  }
+  $('#rImage').onclick = () => $('#rFile').click();
+  $('#rFile').onchange = e => {addPic(e.target.files[0]);e.target.value = '';};
+  body.onpaste = e => {
+    e.preventDefault();
+    const img = Array.from(e.clipboardData.files).find(f => f.type.startsWith('image/'));
+    if (img) addPic(img);
+    else document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+  };
+  $('#rMeta').onclick = () => reviewMeta(r, true);
+  $('#rDocs').onclick = () => {
+    reviewMeta(r, true);
+    $('#reviewMeta [data-doc-add]')?.click();
+    const type = $('#reviewMeta .doc-row:last-child select');
+    if (type) type.value = 'prd';
+  };
+  $('#rMeet').onclick = () => { reviewMeta(r, true); $('#reviewMeetingQ')?.focus(); };
+  $$('[data-meeting]').forEach(b => b.onclick = () => {
+    const m = findMeet(b.dataset.meeting);
+    if (!m || m.deletedAt) { showReview(r); return; }
+    openMeetingDetail(m);
+    $('.d-head .meet-acts').insertAdjacentHTML('afterbegin','<button class="btn sm" id="rBack">返回复盘</button>');
+    $('#rBack').onclick = () => showReview(r);
+  });
+  dlg.onclick = e => { if (e.target === dlg) dlg.close(); };
+  if (fresh) body.focus();
+}
+
 function render() {
-  $('.shortcut span').textContent = ui.tab === 'needs' ? '新建需求' : '新建任务';
+  $('.shortcut span').textContent = ({ reviews: '新建复盘', needs: '新建需求' })[ui.tab] || '新建任务';
   renderNav();
   renderHeader();
   renderStats();
@@ -644,13 +908,15 @@ function render() {
   if (ui.tab === 'board') v.innerHTML = viewBoard();
   else if (ui.tab === 'docs') v.innerHTML = viewDocs();
   else if (ui.tab === 'needs') { v.innerHTML = viewNeeds(); bindNeeds(); }
+  else if (ui.tab === 'reviews') { v.innerHTML = viewReviews(); bindReviews(); }
   else v.innerHTML = viewMeetings();
   for (const [f, n, val] of kept) { const el = $(`#${f} [name="${n}"]`); if (el) el.value = val; }
   if (focus) $(`#${focus[0]} [name="${focus[1]}"]`)?.focus();
 }
 
 function renderNav() {
-  const open = ui.tab === 'needs' ? db.needs.filter(n => !n.deletedAt)
+  const open = ui.tab === 'reviews' ? db.reviews.filter(r => !r.deletedAt)
+    : ui.tab === 'needs' ? db.needs.filter(n => !n.deletedAt)
     : db.tasks.filter(t => !t.deletedAt && t.status !== 'done');
   const cnt = id => open.filter(t => t.project === id).length;
   setHTML('#projectNav', `
@@ -2201,7 +2467,8 @@ async function doSync() {
       if (remote && canon(merged) === canon(remote)) { ok = true; break; }
 
       const content = b64enc(JSON.stringify(merged, null, 1));
-      await syncNeedShots(merged.needs, remote);
+      await syncShots(merged.needs, remote?.needs, shotPath);
+      await syncShots(merged.reviews, remote?.reviews, reviewShotPath);
       const p = await gh('PUT', {
         message: `workbench: sync ${fmtTime(now())}`,
         content,
@@ -2266,6 +2533,8 @@ document.addEventListener('click', e => {
   // 复选框由 change 事件处理
   if (el.type === 'checkbox') return;
   switch (act) {
+    case 'review-open': showReview(findReview(id)); break;
+    case 'review-meta': reviewMeta(findReview(id)); break;
     case 'need-filter': pool.filter = id; render(); break;
     case 'need-open':
       openNeedDetail(db.needs.find(n => n.id === id)); break;
@@ -2443,7 +2712,8 @@ document.addEventListener('keydown', e => {
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === 'n' || e.key === 'N') {
     e.preventDefault();
-    const inp = $(ui.tab === 'needs' ? '#needInput' : ui.tab === 'meetings' ? '#meetInput' : ui.tab === 'docs' ? '#dq' : '#taskInput');
+    const target = { reviews: '#reviewTitle', needs: '#needInput', meetings: '#meetInput', docs: '#dq' };
+    const inp = $(target[ui.tab] || '#taskInput');
     inp.scrollIntoView({ block: 'center' }); inp.focus();
   }
 });
@@ -2458,7 +2728,7 @@ setInterval(() => { if (!document.hidden && !sync.busy) doSync().then(() => runI
 let lastDay = today();
 setInterval(() => { if (today() !== lastDay) { lastDay = today(); render(); } }, 60000);
 // 其他标签页修改了本地数据
-window.addEventListener('storage', e => { if (e.key === LS_DATA) { db = load(LS_DATA, db); db.needs ||= []; render(); } });
+window.addEventListener('storage', e => { if (e.key === LS_DATA) { db = load(LS_DATA, db); for (const k of COLLECTIONS) db[k] ||= []; render(); } });
 
 // 出错时给出提示，而不是留下空白页
 function showFatal(msg) {
