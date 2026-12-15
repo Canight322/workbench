@@ -1891,8 +1891,12 @@ function parseMinutes(text, fileName) {
   const val = k => (raw[k] || []).join('\n').trim();
   const lines = k => val(k).split('\n').map(s => s.trim()).filter(Boolean);
   const [start, end] = val('time').split(/[-–—~～至]/);
-  const teamRoles = parseTeamRoles(lines('teamRoles'));
-  const participants = teamNames(lines('participants').map(s => s.replace(/^[-*•]\s+/, '')).join('、'));
+  // 先拆列再拆团队名，避免把「团队 | 研发、业务」中的业务当作另一个团队。
+  const participantLines = lines('participants').map(s => s.replace(/^[-*•]\s+/, '').replace(/｜/g, '|'));
+  const participants = teamNames(participantLines.map(s => s.split('|')[0]).join('、'));
+  const inlineRoles = parseTeamRoles(participantLines);
+  const separateRoles = parseTeamRoles(lines('teamRoles'));
+  const teamRoles = [...inlineRoles, ...separateRoles.filter(r => !inlineRoles.some(x => x.team === r.team && x.feature === r.feature))];
   if (!raw.participants) for (const r of teamRoles) if (!participants.includes(r.team)) participants.push(r.team);
   const fnClock = fileName.match(/^\d{8}-(\d{2})(\d{2})/);
   // 文档每行「文档名 | 链接」或 Markdown 链接「[文档名](链接)」，只有链接时名字留空
@@ -1904,7 +1908,7 @@ function parseMinutes(text, fileName) {
     // 类型、项目留空时由导入时从会议名称 / 文件名里补；项目名写了但对不上时记下来提示
     type: val('type').replace(/\*\*/g, '').trim(), project: matchProject(val('project')), projectName: val('project'),
     ...(raw.participants || teamRoles.length ? { participants: participants.join('、') } : {}),
-    ...(raw.teamRoles ? { teamRoles: teamRoles.filter(r => participants.includes(r.team)) } : {}),
+    ...(raw.teamRoles || participantLines.some(s => s.includes('|')) ? { teamRoles: teamRoles.filter(r => participants.includes(r.team)) } : {}),
     summary: val('summary'), points: val('points'), conclusion: val('conclusion'),
     myTodos: lines('myTodos').map(l => l.replace(/^(?:[-*•]|\d+[.、)）])\s*/, '')).filter(Boolean).join('\n'), othersTodos: val('othersTodos'), docs,
   };
@@ -1915,8 +1919,11 @@ async function importMinutes(files, all = false) {
   const seen = load(LS_IMPORT, {}), fsync = load(LS_FSYNC, {});
   const res = { added: [], updated: [], todos: 0, todoChanged: 0, todoRemoved: 0, bad: [], files: [] };
   const note = (name, st, msg = '') => res.files.push({ name, st, msg });
+  // 旧版可能把整行存成团队名。只重读这类已同步的文件，不覆盖尚未写回的修改。
+  const retry = new Set(db.meetings.filter(m => m.src && !m.deletedAt && /[|｜]/.test(m.participants || '')
+    && fsync[m.src]?.u === m.u).map(m => m.src));
   for (const file of files) {
-    if (!/\.md$/i.test(file.name) || (!all && seen[file.name] === file.lastModified)) continue;
+    if (!/\.md$/i.test(file.name) || (!all && seen[file.name] === file.lastModified && !retry.has(file.name))) continue;
     const { projectName, ...m } = parseMinutes(await file.text(), file.name);
     seen[file.name] = file.lastModified;  // 缺字段的文件改好后修改时间会变，到时再读
     if (!m.title) { res.bad.push(file.name); note(file.name, 'bad', '没有读到【会议名称】'); continue; }
@@ -2043,6 +2050,12 @@ function meetingFieldText(m) {
     points: m.points || '', conclusion: m.conclusion || '', myTodos: m.myTodos || '', othersTodos: m.othersTodos || '',
   };
 }
+function participantText(m) {
+  return teamNames(m.participants).map(team => {
+    const rows = (m.teamRoles || []).filter(row => row.team === team);
+    return rows.length ? teamRoleText(rows) : team;
+  }).join('\n');
+}
 function applyMeetingToMd(text, m, fileName) {
   const was = parseMinutes(text, fileName), want = meetingFieldText(m);
   const cur = { ...was, teamRoles: teamRoleText(was.teamRoles), time: was.start ? was.start + (was.end ? '-' + was.end : '') : '', project: projectOf(was.project)?.name || '' };
@@ -2054,17 +2067,29 @@ function applyMeetingToMd(text, m, fileName) {
     out.forEach((x, j) => { x.end = j + 1 < out.length ? out[j + 1].i : lines.length; });
     return out;
   };
+  // 新纪要和单段纪要只写【参与方】，旧的双段模板继续分别写回。
+  const parts = sections();
+  const combined = !parts.some(sec => sec.k === 'teamRoles');
+  if (combined) {
+    cur.participants = participantText(was);
+    want.participants = participantText(m);
+  } else if (cur.teamRoles !== want.teamRoles) {
+    // 同时使用两种写法时，更新分工需同步清除名单中的旧角色。
+    const list = parts.find(sec => sec.k === 'participants');
+    if (list && lines.slice(list.i, list.end).some(line => /[|｜]/.test(line))) cur.participants = null;
+  }
   // 段落末尾的空行留着，保持原来的段间距
   const tailBlank = (from, to) => { let n = 0; while (to - 1 - n > from && !lines[to - 1 - n].trim()) n++; return n; };
   const setSection = (k, value) => {
     const sec = sections().find(x => x.k === k);
     const label = FIELD_LABEL[k];
+    const multi = MULTI.has(k) || (k === 'participants' && combined);
     if (!sec) {
       if (!value) return;
       // 纪要里没有这个标签：按模板顺序插到后面第一个已有标签之前，都没有就加在末尾
-      const block = MULTI.has(k) ? [`【${label}】`, ...value.split('\n')] : [`【${label}】${value}`];
+      const block = multi ? [`【${label}】`, ...value.split('\n')] : [`【${label}】${value}`];
       const later = sections().find(x => FIELD_ORDER.indexOf(x.k) > FIELD_ORDER.indexOf(k));
-      if (later) lines.splice(later.i, 0, ...block, ...(MULTI.has(k) ? [''] : []));
+      if (later) lines.splice(later.i, 0, ...block, ...(multi ? [''] : []));
       else lines.push(...(lines.at(-1)?.trim() ? [''] : []), ...block);
       return;
     }
@@ -2076,10 +2101,11 @@ function applyMeetingToMd(text, m, fileName) {
       const bullet = sample.match(/^\s*([-*•])\s/)?.[1], num = /^\s*\d+[.、)）]\s*/.test(sample);
       body = todoLines(value).map((l, i) => (bullet ? `${bullet} ${l}` : num ? `${i + 1}. ${l}` : l));
     } else body = value ? value.split('\n') : [];
-    const repl = MULTI.has(k) ? [sec.head.trimEnd(), ...body] : [sec.head + (body[0] || ''), ...body.slice(1)];
+    const repl = multi ? [sec.head.trimEnd(), ...body] : [sec.head + (body[0] || ''), ...body.slice(1)];
     lines.splice(sec.i, sec.end - sec.i, ...repl, ...blanks);
   };
   for (const k of Object.keys(FIELD_LABEL)) {
+    if (combined && k === 'teamRoles') continue;
     const same = k === 'myTodos' ? todoLines(cur.myTodos).join('\n') === todoLines(want.myTodos).join('\n') : (cur[k] || '').trim() === (want[k] || '').trim();
     if (!same) setSection(k, want[k]);
     else if (k === 'teamRoles' && was.teamRoles?.some(r => !r.feature)) {
