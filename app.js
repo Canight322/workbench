@@ -763,7 +763,7 @@ function bindReviews(pendingPrd) {
     if (doc && openExisting(doc)) return;
     const docs = doc ? [{ ...doc, name: doc.name || title }] : [];
     const r = { id: uid(), title, project: ui.project === 'all' ? '' : ui.project,
-      docs, meetings: [], parties: {}, body: '', preview: '', shots: [], u: now() };
+      docs, meetings: [], body: '', preview: '', shots: [], u: now() };
     db.reviews.push(r);
     form.prd = null;
     input.value = ''; reviewQuery = '';
@@ -771,28 +771,33 @@ function bindReviews(pendingPrd) {
     showReview(r, true);
   };
 }
-function isRequirementReview(m) {
-  return (m.type || '').includes('需求评审');
+// 旧版参与方保存在复盘里。只有旧记录一致时才共用，会议主动清空后不再回填。
+function meetingParties(m, review) {
+  if (m.participants != null) return m.participants;
+  if (!m.id) return '';
+  const prior = new Set(db.reviews.filter(r => !r.deletedAt && r.meetings.includes(m.id))
+    .map(r => r.parties?.[m.id]?.trim()).filter(Boolean));
+  return prior.size === 1 ? [...prior][0] : review?.parties?.[m.id] || '';
 }
 function meetingTypeTag(m) {
   return `<span class="tag purple">${esc(m.type || '其他')}</span>`;
 }
 function reviewMeetingRow(m, r) {
-  const parties = isRequirementReview(m) && r.parties?.[m.id];
+  const parties = meetingParties(m, r);
   return `<button class="r-meeting" data-meeting="${esc(m.id)}">
     <span class="mono">${mdSlash(parseYmd(m.date))}</span>
     ${meetingTypeTag(m)}
     <span class="r-m-title">${esc(m.title)}</span>
-    ${parties ? `<span class="r-parties" title="参与方">${esc(parties)}</span>` : ''}
-    ${ICON.right}</button>`;
+    ${parties ? `<span class="r-parties" title="参与方">${teamTags(parties)}</span>` : ''}
+    ${ICON.right}${teamSummary(m)}</button>`;
 }
 function reviewMeetingOption(m, r) {
-  const linked = r.meetings.includes(m.id);
-  return `<div class="r-choice">
+  const linked = r.meetings.includes(m.id), parties = meetingParties(m, r);
+  return `<div class="r-choice" data-roles="${esc(teamSearch(m))}">
     <label class="inline-check"><input type="checkbox" name="meetings" value="${esc(m.id)}" ${linked?'checked':''}>
       <span class="mono">${mdSlash(parseYmd(m.date))}</span>
-      ${meetingTypeTag(m)}<span class="r-m-title">${esc(m.title)}</span></label>
-    ${isRequirementReview(m) ? `<label class="r-party" ${linked?'':'hidden'}>参与方<input class="field" name="party-${esc(m.id)}" value="${esc(r.parties?.[m.id] || '')}" placeholder="选填，如 UI、CRM、设计"></label>` : ''}
+      ${meetingTypeTag(m)}<span class="r-m-title">${esc(m.title)}</span>
+      ${parties ? `<span class="r-parties" title="参与方">${teamTags(parties)}</span>` : ''}</label>
     </div>`;
 }
 function reviewMeta(r, back = false) {
@@ -822,25 +827,16 @@ function reviewMeta(r, back = false) {
       return false;
     }
     const meetings = f.getAll('meetings');
-    const parties = Object.fromEntries(meetings.map(id => [id, (f.get('party-'+id)||'').trim()]).filter(([,v]) => v));
     const current = findReview(r.id);
     if (!current || current.deletedAt) return toast('这篇复盘已被删除');
-    patch(current, { title, project: f.get('project'), docs, meetings, parties });
+    patch(current, { title, project: f.get('project'), docs, meetings });
     if (back) { showReview(current); return false; }
   });
   wireDocs($('#reviewMeta'));
-  $('.r-checks').onchange = e => {
-    if (e.target.name !== 'meetings') return;
-    const field = $('.r-party',e.target.closest('.r-choice'));
-    if (field) field.hidden = !e.target.checked;
-  };
   $('#reviewMeetingQ').oninput = e => {
     const q = e.target.value.trim().toLowerCase();
     const rows = $$('.r-choice');
-    rows.forEach(row => {
-      const tags = $('.r-party input',row)?.value || '';
-      row.hidden = !($('.inline-check',row).textContent+' '+tags).toLowerCase().includes(q);
-    });
+    rows.forEach(row => { row.hidden = !(row.textContent + row.dataset.roles).toLowerCase().includes(q); });
     $('#noMeeting').hidden = rows.some(row => !row.hidden);
   };
   $('#rCancel').onclick = () => back ? showReview(r) : dlg.close();
@@ -1004,6 +1000,7 @@ function render() {
   else if (ui.tab === 'reviews') { v.innerHTML = viewReviews(); bindReviews(pendingPrd); }
   else v.innerHTML = viewMeetings();
   for (const [f, n, val] of kept) { const el = $(`#${f} [name="${n}"]`); if (el) el.value = val; }
+  if ($('#meetForm')) wireTeams($('#meetForm'));
   if (focus) $(`#${focus[0]} [name="${focus[1]}"]`)?.focus();
 }
 
@@ -1416,7 +1413,7 @@ function filteredMeetings() {
     .filter(m => (ui.project === 'all' || m.project === ui.project) && (ui.mProject === 'all' || m.project === ui.mProject))
     .filter(m => ui.mType === 'all' || m.type === ui.mType)
     .filter(m => (!ui.mFrom || m.date >= ui.mFrom) && (!ui.mTo || m.date <= ui.mTo))
-    .filter(m => !q || [m.title, m.summary, m.points, m.conclusion, m.myTodos, m.othersTodos, ...(m.docs || []).map(d => d.name)].some(s => (s || '').toLowerCase().includes(q)))
+    .filter(m => !q || [m.title, meetingParties(m), teamSearch(m), m.summary, m.points, m.conclusion, m.myTodos, m.othersTodos, ...(m.docs || []).map(d => d.name)].some(s => (s || '').toLowerCase().includes(q)))
     .sort((a, b) => (b.date + b.start).localeCompare(a.date + a.start));
 }
 
@@ -1424,6 +1421,111 @@ function nowSlot() {
   const d = new Date(); d.setMinutes(d.getMinutes() < 30 ? 30 : 60, 0, 0);
   const e = new Date(d.getTime() + 36e5);
   return [ymd(d), `${pad(d.getHours())}:${pad(d.getMinutes())}`, `${pad(e.getHours())}:${pad(e.getMinutes())}`];
+}
+
+const TEAM_ROLES = ['产品', '研发'];
+const teamNames = text => [...new Set((text || '').split(/[，,、;；\n]/).map(s => s.trim()).filter(Boolean))];
+const teamLabel = name => `<span class="tag team-chip">${esc(name)}</span>`;
+const teamTags = text => teamNames(text).map(teamLabel).join('');
+function teamLines(m) {
+  if (!m.teamRoles?.length) return [];
+  const names = new Set(teamNames(meetingParties(m)));
+  return m.teamRoles.filter(t => names.has(t.team));
+}
+function teamSearch(m) {
+  return teamLines(m).map(t => [t.team,t.feature,...t.roles].join(' ')).join(' ');
+}
+function teamSummary(m) {
+  const lines = teamLines(m);
+  if (!lines.length) return '';
+  return `<span class="team-summary">${[...new Set(lines.map(t => t.team))].map(name =>
+    `<span class="team-line"><b>${esc(name)}</b>${lines.filter(t => t.team===name).map(t =>
+    `<span class="team-item">${esc(t.feature)}${t.feature && t.roles.length ? ' · ' : ''}<span>${esc(t.roles.join('、'))}</span></span>`).join('')}</span>`).join('')}</span>`;
+}
+function teamField(m) {
+  return `<div class="team-widget">
+    <div class="team-cap">参与方<span class="hint-inline">回车生成标签，点击标签补充功能和角色</span></div>
+    <div class="field team-entry"><span class="team-chips"></span><input name="teamDraft" aria-label="参与方" placeholder="如 UI、CRM、设计" autocomplete="off"></div>
+    <input type="hidden" name="participants" value="${esc(meetingParties(m))}">
+    <input type="hidden" name="teamRoles" value="${esc(JSON.stringify(teamLines(m)))}">
+    <div class="team-config"></div>
+  </div>`;
+}
+function wireTeams(form) {
+  const box = $('.team-widget',form), entry = $('.team-entry input',box);
+  const names = $('[name=participants]',box), detail = $('[name=teamRoles]',box);
+  const roles = TEAM_ROLES;
+  const teams = teamNames(names.value);
+  const rows = JSON.parse(detail.value);
+  let selected = '';
+  const panel = $('.team-config',box);
+  const sync = () => {
+    names.value = teams.join('、');
+    detail.value = JSON.stringify(rows.map(r => ({ ...r, feature:r.feature.trim() })).filter(r => teams.includes(r.team) && (r.feature || r.roles.length)));
+  };
+  function drawTags() {
+    $('.team-chips',box).innerHTML = teams.map((t,i) => `<span class="tag team-chip ${selected === t ? 'green' : ''}">
+      <button type="button" data-team="${i}" aria-expanded="${selected === t}">${esc(t)}${rows.some(r=>r.team===t && (r.feature || r.roles.length)) ? '<span class="team-dot"></span>' : ''}</button>
+      <button type="button" aria-label="移除${esc(t)}" data-remove-team="${i}">${ICON.x}</button></span>`).join('');
+    entry.placeholder = teams.length ? '继续添加' : '如 UI、CRM、设计';
+  }
+  function drawPanel() {
+    panel.replaceChildren();
+    if (!selected) return;
+    if (!rows.some(t=>t.team===selected)) rows.push({ team:selected, feature:'', roles:[] });
+    panel.innerHTML = `<div class="team-head"><strong>${esc(selected)}</strong><span>功能与角色</span>
+      <button type="button" class="add-doc" data-collapse>收起</button></div>
+      ${rows.map((row,i)=>row.team!==selected ? '' : `<div class="team-row" data-row="${i}">
+        <input class="field" aria-label="负责功能" placeholder="功能名称（选填）" value="${esc(row.feature)}">
+        ${roles.map(role=>`<button type="button" class="tag" data-role="${role}" aria-pressed="${row.roles.includes(role)}">${role}</button>`).join('')}
+        <button type="button" class="ib" data-delete aria-label="移除此行">${ICON.x}</button></div>`).join('')}
+      <button type="button" class="add-doc" data-add>${ICON.plus}添加功能</button>`;
+  }
+  function addTeams() {
+    for (const name of teamNames(entry.value)) if (!teams.some(t=>t.toLowerCase()===name.toLowerCase())) teams.push(name);
+    entry.value = ''; sync(); drawTags();
+  }
+  entry.onkeydown = e => {
+    if (e.isComposing || e.keyCode===229) return;
+    if (e.key==='Enter' || /^[，,、;；]$/.test(e.key)) { e.preventDefault(); addTeams(); }
+  };
+  entry.oninput = e => { if (!e.isComposing && /[，,、;；]/.test(entry.value)) addTeams(); };
+  entry.onpaste = e => {
+    const text = e.clipboardData.getData('text/plain');
+    if (/[\r\n]/.test(text)) { e.preventDefault(); entry.value += text.replace(/[\r\n]+/g,'、'); addTeams(); }
+  };
+  // 切到旧标签时先让点击完成，避免重画标签打断点击。
+  entry.onblur = e => {
+    if (entry.value.trim() && !e.relatedTarget?.closest('.team-chips')) addTeams();
+  };
+  form.addEventListener('submit',()=>{ if (entry.value.trim()) addTeams(); },true);
+  box.oninput = e => {
+    const row = e.target.closest('[data-row]');
+    if (row) { rows[row.dataset.row].feature=e.target.value; sync(); drawTags(); }
+  };
+  box.onclick = e => {
+    const b=e.target.closest('button');
+    if (!b) { if (e.target.closest('.team-entry')) entry.focus(); return; }
+    const d = b.dataset;
+    if (entry.value.trim()) addTeams();
+    if ('team' in d) selected = selected===teams[d.team] ? '' : teams[d.team];
+    else if ('removeTeam' in d) {
+      const name=teams.splice(+d.removeTeam,1)[0];
+      if (name===selected) selected='';
+      for(let i=rows.length-1;i>=0;i--) if (rows[i].team===name) rows.splice(i,1);
+    } else if ('collapse' in d) selected='';
+    else if ('add' in d) rows.push({team:selected,feature:'',roles:[]});
+    else if ('delete' in d) rows.splice(+b.closest('[data-row]').dataset.row,1);
+    else if (d.role) {
+      const row = rows[b.closest('[data-row]').dataset.row];
+      row.roles = roles.filter(r => r===d.role ? !row.roles.includes(r) : row.roles.includes(r));
+      b.setAttribute('aria-pressed',row.roles.includes(d.role));
+      sync(); drawTags(); return;
+    }
+    sync(); drawTags(); drawPanel();
+    if ('add' in d) $$('.team-row input',panel).at(-1).focus();
+  };
+  drawTags();
 }
 
 function meetingFields(m = {}, inDialog = false) {
@@ -1439,6 +1541,7 @@ function meetingFields(m = {}, inDialog = false) {
       <label>会议类型<input class="field" name="type" list="typeList${inDialog ? 'D' : ''}" value="${esc(m.type || '')}" placeholder="选择或输入新类型"><datalist id="typeList${inDialog ? 'D' : ''}">${meetingTypes().map(t => `<option value="${esc(t)}">`).join('')}</datalist></label>
       <label>关联项目<select class="field" name="project">${projectOptions(m.project ?? (ui.project !== 'all' ? ui.project : ''))}</select></label>
     </div>
+    ${teamField(m)}
     <label>一句话总结<input class="field" name="summary" value="${esc(m.summary)}" placeholder="卡片上只显示这一句"></label>
     <label>讨论要点<textarea class="field" name="points">${esc(m.points)}</textarea></label>
     <label>结论<textarea class="field" name="conclusion">${esc(m.conclusion)}</textarea></label>
@@ -1461,7 +1564,7 @@ function viewMeetings() {
     </form>
 
     <div class="panel filters">
-      <label class="search">${ICON.search}<input id="mq" placeholder="搜索会议名称、文档名、要点、结论…" value="${esc(ui.mq)}"></label>
+      <label class="search">${ICON.search}<input id="mq" placeholder="搜索会议名称、参与方、文档名、要点、结论…" value="${esc(ui.mq)}"></label>
       <select class="field" id="mProject">${projectOptions(ui.mProject, '全部项目')}</select>
       <select class="field" id="mType"><option value="all">全部类型</option>${meetingTypes().map(t => `<option ${ui.mType === t ? 'selected' : ''}>${t}</option>`).join('')}</select>
       <input class="field" type="date" id="mFrom" value="${esc(ui.mFrom)}"><span class="to">至</span><input class="field" type="date" id="mTo" value="${esc(ui.mTo)}">
@@ -1514,12 +1617,13 @@ function viewDocs() {
 
 // 会议卡片：标题行带类型、项目标签；右侧每个文档一个图标按钮（🎤 纪要 / 📄 PRD / ↗ 其他），竖线后是编辑（删除放在编辑窗口里）
 function meetCard(m) {
+  const parties = meetingParties(m);
   const d = parseYmd(m.date);
   const time = m.start ? ` ${esc(m.start)}${m.end ? '–' + esc(m.end) : ''}` : '';
   return `<div class="card meet-card" id="m-${m.id}" data-act="meet-open" data-id="${m.id}">
     <div class="card-main">
       <div class="meet-head"><span class="meet-name">${esc(m.title)}</span><span class="tag purple">${esc(m.type || '其他')}</span>${projectTag(m.project)}</div>
-      <div class="meet-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}</div>
+      <div class="meet-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}${parties ? `　·　<span class="meet-parties">参与方　${esc(parties)}</span>` : ''}</div>
       ${m.summary ? `<div class="meet-preview">${esc(m.summary)}</div>` : ''}
     </div>
     ${meetActs(m)}
@@ -1558,6 +1662,7 @@ function meetActs(m) {
 // 会议详情：只读，点窗口外关闭；点 ✎ 才进入编辑
 const ST_CLASS = { todo: 'st-todo-s', doing: 'st-doing-s', done: 'st-done-s' };
 function openMeetingDetail(m) {
+  const parties = meetingParties(m);
   const d = parseYmd(m.date);
   const time = m.start ? ` ${esc(m.start)}${m.end ? '–' + esc(m.end) : ''}` : '';
   const mine = db.tasks.filter(t => t.meeting === m.id && !t.deletedAt).sort((a, b) => a.createdAt - b.createdAt);
@@ -1567,7 +1672,8 @@ function openMeetingDetail(m) {
   openDialog(`<div class="detail" tabindex="-1" autofocus>
     <div class="d-head">
       <div class="d-main"><div class="d-title">${esc(m.title)}</div>
-        <div class="d-sub"><span class="d-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}</span><span class="tag purple">${esc(m.type || '其他')}</span>${projectTag(m.project)}</div></div>
+        <div class="d-sub"><span class="d-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}</span><span class="tag purple">${esc(m.type || '其他')}</span>${projectTag(m.project)}</div>
+        ${parties ? `<div class="d-sub meet-parties">参与方 ${teamTags(parties)}</div>${teamSummary(m)}` : ''}</div>
       ${meetActs(m)}
     </div>
     <div class="d-body">
@@ -1739,7 +1845,7 @@ const todoMsg = r => [r.n && `生成 ${r.n} 条关联待办`, r.changed && `更�
 // 纪要链接必填；文档改过后更新原来那条会议记录；「我的待办」新增的行生成关联待办
 const LS_IMPORT = 'wb.import';  // 已读过的纪要文件：文件名 → 修改时间
 const MD_KEYS = {
-  会议名称: 'title', 纪要链接: 'link', 日期: 'date', 时间: 'time', 类型: 'type', 会议类型: 'type', 项目: 'project', 关联项目: 'project',
+  会议名称: 'title', 纪要链接: 'link', 日期: 'date', 时间: 'time', 类型: 'type', 会议类型: 'type', 项目: 'project', 关联项目: 'project', 参与方: 'participants', 参会方: 'participants', 功能与角色: 'teamRoles',
   MRD: 'mrd', 需求文档: 'mrd', PRD: 'prd', 产品需求文档: 'prd', TDD: 'tdd', 技术方案: 'tdd', 技术方案文档: 'tdd',
   'FE-TDD': 'fe', 前端技术方案: 'fe', 'BE-TDD': 'be', 后端技术方案: 'be', TC: 'tc', 测试方案: 'tc',
   周会跟踪表: 'track', 跟踪表: 'track', TRACKING: 'track', 其他文档: 'other', 文档: 'other',
@@ -1758,6 +1864,19 @@ function normDate(s, fileName) {
 const findUrl = s => (String(s || '').match(/https?:\/\/[^\s)\]>）]+/i) || [''])[0];
 const normClock = s => { const m = (s || '').match(/(\d{1,2})[:：](\d{2})/); return m ? `${pad(m[1])}:${m[2]}` : ''; };
 
+// 功能与角色每行「参与方 | 功能 | 产品、研发」，用首尾分隔符拆分，功能名可含竖线。
+function parseTeamRoles(lines) {
+  return lines.flatMap(line => {
+    const fields = line.replace(/^[-*•]\s+/, '').split('|');
+    if (fields.length < 3) return [];
+    const team = fields.shift().trim(), roleNames = teamNames(fields.pop());
+    const feature = fields.join('|').trim(), roles = TEAM_ROLES.filter(role => roleNames.includes(role));
+    return team && (feature || roles.length) ? [{ team, feature, roles }] : [];
+  });
+}
+function teamRoleText(rows = []) {
+  return rows.map(r => [r.team, r.feature, r.roles.join('、')].join(' | ').trimEnd()).join('\n');
+}
 function parseMinutes(text, fileName) {
   const raw = {};
   let cur = null;
@@ -1772,6 +1891,9 @@ function parseMinutes(text, fileName) {
   const val = k => (raw[k] || []).join('\n').trim();
   const lines = k => val(k).split('\n').map(s => s.trim()).filter(Boolean);
   const [start, end] = val('time').split(/[-–—~～至]/);
+  const teamRoles = parseTeamRoles(lines('teamRoles'));
+  const participants = teamNames(lines('participants').map(s => s.replace(/^[-*•]\s+/, '')).join('、'));
+  if (!raw.participants) for (const r of teamRoles) if (!participants.includes(r.team)) participants.push(r.team);
   const fnClock = fileName.match(/^\d{8}-(\d{2})(\d{2})/);
   // 文档每行「文档名 | 链接」或 Markdown 链接「[文档名](链接)」，只有链接时名字留空
   const docs = DOC_KINDS.flatMap(({ k: label }) => lines(label).map(l => docFromLine(l, label))).filter(Boolean);
@@ -1781,6 +1903,8 @@ function parseMinutes(text, fileName) {
     start: normClock(start) || (val('time') ? '' : fnClock ? `${fnClock[1]}:${fnClock[2]}` : ''), end: normClock(end),
     // 类型、项目留空时由导入时从会议名称 / 文件名里补；项目名写了但对不上时记下来提示
     type: val('type').replace(/\*\*/g, '').trim(), project: matchProject(val('project')), projectName: val('project'),
+    ...(raw.participants || teamRoles.length ? { participants: participants.join('、') } : {}),
+    ...(raw.teamRoles ? { teamRoles: teamRoles.filter(r => participants.includes(r.team)) } : {}),
     summary: val('summary'), points: val('points'), conclusion: val('conclusion'),
     myTodos: lines('myTodos').map(l => l.replace(/^(?:[-*•]|\d+[.、)）])\s*/, '')).filter(Boolean).join('\n'), othersTodos: val('othersTodos'), docs,
   };
@@ -1816,6 +1940,8 @@ async function importMinutes(files, all = false) {
     }
     // 网页上补的文档也保留
     const next = { ...m, docs: mergeDocs(m.docs, old.docs) };
+    // 旧纪要没有分工字段时，保留网页上给仍在场的团队补充的内容。
+    if (m.participants != null && !m.teamRoles && old.teamRoles) next.teamRoles = teamLines({ ...old, ...m });
     if (Object.keys(next).every(k => JSON.stringify(next[k] ?? '') === JSON.stringify(old[k] ?? ''))) { note(file.name, 'same', info(old)); synced(old); continue; }
     const prev = old.myTodos;
     Object.assign(old, next, { src: file.name, u: now() });
@@ -1902,9 +2028,9 @@ const runImport = manual => autoImport(manual).then(() => flushWrites()).catch(e
 // 只替换改过的【标签】段，其他内容和格式不动。每个文件记下上次同步时的文件修改时间（mod）和会议的 u，
 // 会议 u 更新了才写；写之前文件的修改时间变了 = 本地也改过，让用户选保留哪边
 const LS_FSYNC = 'wb.fsync';
-const FIELD_LABEL = { title: '会议名称', link: '纪要链接', date: '日期', time: '时间', type: '会议类型', project: '关联项目', summary: '一句话总结', points: '讨论要点', conclusion: '结论', myTodos: '我的待办', othersTodos: '他人待办' };
-const MULTI = new Set(['points', 'conclusion', 'myTodos', 'othersTodos']);
-const FIELD_ORDER = ['title', 'link', 'date', 'time', 'type', 'project', 'mrd', 'prd', 'tdd', 'fe', 'be', 'tc', 'track', 'other', 'summary', 'points', 'conclusion', 'myTodos', 'othersTodos'];
+const FIELD_LABEL = { title: '会议名称', link: '纪要链接', date: '日期', time: '时间', type: '会议类型', project: '关联项目', participants: '参与方', teamRoles: '功能与角色', summary: '一句话总结', points: '讨论要点', conclusion: '结论', myTodos: '我的待办', othersTodos: '他人待办' };
+const MULTI = new Set(['teamRoles', 'points', 'conclusion', 'myTodos', 'othersTodos']);
+const FIELD_ORDER = ['title', 'link', 'date', 'time', 'type', 'project', 'participants', 'teamRoles', 'mrd', 'prd', 'tdd', 'fe', 'be', 'tc', 'track', 'other', 'summary', 'points', 'conclusion', 'myTodos', 'othersTodos'];
 const DOC_LABEL = { mrd: 'MRD', prd: 'PRD', tdd: 'TDD', fe: 'FE-TDD', be: 'BE-TDD', tc: 'TC', track: '周会跟踪表', other: '其他文档' };
 const LABEL_RE = /^(\s*(?:[-*>#]+\s*)?(?:\*\*|__)?【(.+?)】(?:\*\*|__)?\s*[:：]?\s*)(.*)$/;
 const labelKey = name => [name, ...name.split(/[/／|]/)].map(x => MD_KEYS[x.trim()] || MD_KEYS[x.trim().toUpperCase()]).find(Boolean);
@@ -1912,13 +2038,14 @@ const labelKey = name => [name, ...name.split(/[/／|]/)].map(x => MD_KEYS[x.tri
 function meetingFieldText(m) {
   return {
     title: m.title, link: m.link || '', date: m.date || '', time: m.start ? m.start + (m.end ? '-' + m.end : '') : '',
-    type: m.type || '', project: projectOf(m.project)?.name || '', summary: m.summary || '',
+    type: m.type || '', project: projectOf(m.project)?.name || '', participants: m.participants || '',
+    teamRoles: teamRoleText(teamLines(m)), summary: m.summary || '',
     points: m.points || '', conclusion: m.conclusion || '', myTodos: m.myTodos || '', othersTodos: m.othersTodos || '',
   };
 }
 function applyMeetingToMd(text, m, fileName) {
   const was = parseMinutes(text, fileName), want = meetingFieldText(m);
-  const cur = { ...was, time: was.start ? was.start + (was.end ? '-' + was.end : '') : '', project: projectOf(was.project)?.name || '' };
+  const cur = { ...was, teamRoles: teamRoleText(was.teamRoles), time: was.start ? was.start + (was.end ? '-' + was.end : '') : '', project: projectOf(was.project)?.name || '' };
   let lines = text.replace(/\r/g, '').split('\n');
   // 每个标签段：标签所在行 → 下一个标签前
   const sections = () => {
@@ -2272,6 +2399,7 @@ function readMeeting(f) {
     link: safeLink(f.get('link')),
     date: f.get('date') || today(), start: f.get('start') || '', end: f.get('end') || '',
     type: (f.get('type') || '').trim() || '其他', project: f.get('project') || '',
+    participants: (f.get('participants') || '').trim(), teamRoles: JSON.parse(f.get('teamRoles') || '[]'),
     summary: (f.get('summary') || '').trim(),
     points: (f.get('points') || '').trim(), conclusion: (f.get('conclusion') || '').trim(),
     myTodos: (f.get('myTodos') || '').trim(), othersTodos: (f.get('othersTodos') || '').trim(),
@@ -2351,12 +2479,17 @@ function editMeeting(m) {
       <button class="btn primary">保存</button>
     </div>
   </form>`, f => {
-    const prev = m.myTodos;
-    Object.assign(m, { title: f.get('title').trim() || m.title, ...readMeeting(f), docs: readDocs($('#dlg form')), u: now() });
+    // 同步可能在编辑期间替换 db，保存时取回当前记录。
+    m = findMeet(m.id);
+    if (!m || m.deletedAt) return toast('这场会议已被删除');
+    const prev = m.myTodos, fields = readMeeting(f);
+    if (!fields.participants && m.participants == null && !meetingParties(m)) delete fields.participants;
+    Object.assign(m, { title: f.get('title').trim() || m.title, ...fields, docs: readDocs($('#dlg form')), u: now() });
     const msg = todoMsg(syncMyTodos(m, prev));
     commit();
     if (msg) toast(`已${msg}`);
   });
+  wireTeams($('#dlg form'));
   wireDocs($('#dlg form'));
   $('#dlgDel').onclick = () => { dlg.close(); removeMeeting(m); };
 }
@@ -2787,6 +2920,10 @@ document.addEventListener('submit', e => {
       return;
     }
     if (ui.meetMore) f.reset(); else f.title.value = '';
+    // 隐藏字段不会被 reset 清空，重绘前清除，避免带入下一场会议。
+    f.elements.participants.value = '';
+    f.elements.teamRoles.value = '[]';
+    f.elements.teamDraft.value = '';
     const m = { id: uid(), title, ...base, docs: [], createdAt: now(), deletedAt: 0, u: now() };
     db.meetings.push(m);
     const { n } = syncMyTodos(m);
