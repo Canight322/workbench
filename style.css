@@ -688,7 +688,7 @@ button.doc-btn { cursor: pointer; }
  .r-bar { gap: 0; padding: 5px; }
 }
 
-.team-widget { min-width:0; }
+.team-widget { min-width:0; container-type:inline-size; }
 .team-cap { color:var(--muted); font-size:13px; line-height:19px; margin-bottom:5px; }
 .team-entry { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:5px 8px; cursor:text; }
 .team-entry:focus-within { border-color:var(--green); }
@@ -708,11 +708,10 @@ button.doc-btn { cursor: pointer; }
 .team-head strong { color:var(--text); overflow-wrap:anywhere; }
 .team-head button { margin-left:auto; flex:none; }
 .team-config .add-doc { justify-self:start; }
-.team-row { display:grid; grid-template-columns:minmax(0,1fr) auto auto 24px; align-items:center; gap:8px; }
-.team-row .tag { padding:3px 12px; line-height:20px; border:1px solid transparent; }
+.team-row { display:grid; grid-template-columns:minmax(0,1fr) repeat(4,64px) 24px; align-items:center; gap:8px; }
+.team-row .tag { padding:3px 0; justify-content:center; line-height:20px; border:1px solid transparent; }
 .team-row .tag[aria-pressed=true] { background:var(--green-bg); color:var(--green); border-color:var(--green-bg-2); font-weight:600; }
 .team-row .tag[aria-pressed=true]:before { content:'✓'; }
-.team-row .tag[aria-pressed=false] { padding:3px 20px; }
 .team-row .ib { width:24px; }
 .team-row .ib:hover { color:var(--red); }
 .team-summary { display:grid; gap:4px; font-size:12px; line-height:18px; color:var(--muted); }
@@ -726,11 +725,16 @@ button.doc-btn { cursor: pointer; }
 .r-parties { display:flex; flex-wrap:wrap; gap:4px; }
 .r-parties .team-chip { padding:0 6px; }
 @media(max-width:620px){
- .team-row { gap:4px; }
- .team-row .tag { padding:3px 5px; }
- .team-row .tag[aria-pressed=false] { padding:3px 12px; }
  .r-meeting .team-summary { grid-column:2/5; grid-row:3; }
  .team-line { gap:3px 8px; }
  .team-item+.team-item { border:0; padding-left:0; }
  .r-meeting .r-parties { max-width:146px; }
+}
+
+@container (max-width: 460px) {
+  .team-row { grid-template-columns: repeat(4,minmax(0,1fr)); gap:6px; }
+  .team-row .field { grid-column:1/-1; grid-row:1; padding-right:32px; }
+  .team-row .ib { grid-column:4; grid-row:1; justify-self:end; margin-right:4px; }
+  .team-row .tag { gap:3px; }
+  .team-row + .team-row { margin-top:5px; }
 }

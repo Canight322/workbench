@@ -1423,7 +1423,7 @@ function nowSlot() {
   return [ymd(d), `${pad(d.getHours())}:${pad(d.getMinutes())}`, `${pad(e.getHours())}:${pad(e.getMinutes())}`];
 }
 
-const TEAM_ROLES = ['产品', '研发'];
+const TEAM_ROLES = ['产品', '研发', '业务', '运营'];
 const teamNames = text => [...new Set((text || '').split(/[，,、;；\n]/).map(s => s.trim()).filter(Boolean))];
 const teamLabel = name => `<span class="tag team-chip">${esc(name)}</span>`;
 const teamTags = text => teamNames(text).map(teamLabel).join('');
