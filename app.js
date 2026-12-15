@@ -1864,18 +1864,18 @@ function normDate(s, fileName) {
 const findUrl = s => (String(s || '').match(/https?:\/\/[^\s)\]>）]+/i) || [''])[0];
 const normClock = s => { const m = (s || '').match(/(\d{1,2})[:：](\d{2})/); return m ? `${pad(m[1])}:${m[2]}` : ''; };
 
-// 功能与角色每行「参与方 | 功能 | 产品、研发」，用首尾分隔符拆分，功能名可含竖线。
+// 未填功能时用「团队 | 角色」。兼容旧版空中列和含竖线的功能名。
 function parseTeamRoles(lines) {
   return lines.flatMap(line => {
     const fields = line.replace(/^[-*•]\s+/, '').split('|');
-    if (fields.length < 3) return [];
+    if (fields.length < 2) return [];
     const team = fields.shift().trim(), roleNames = teamNames(fields.pop());
     const feature = fields.join('|').trim(), roles = TEAM_ROLES.filter(role => roleNames.includes(role));
     return team && (feature || roles.length) ? [{ team, feature, roles }] : [];
   });
 }
 function teamRoleText(rows = []) {
-  return rows.map(r => [r.team, r.feature, r.roles.join('、')].join(' | ').trimEnd()).join('\n');
+  return rows.map(r => [r.team, ...(r.feature ? [r.feature] : []), r.roles.join('、')].join(' | ').trimEnd()).join('\n');
 }
 function parseMinutes(text, fileName) {
   const raw = {};
@@ -2082,6 +2082,16 @@ function applyMeetingToMd(text, m, fileName) {
   for (const k of Object.keys(FIELD_LABEL)) {
     const same = k === 'myTodos' ? todoLines(cur.myTodos).join('\n') === todoLines(want.myTodos).join('\n') : (cur[k] || '').trim() === (want[k] || '').trim();
     if (!same) setSection(k, want[k]);
+    else if (k === 'teamRoles' && was.teamRoles?.some(r => !r.feature)) {
+      // 下次正常写回时只修复旧的空中列，保留原有列表、缩进及其他行。
+      const sec = sections().find(x => x.k === k);
+      if (!sec) continue;
+      for (let i = sec.i; i < sec.end; i++) {
+        const line = lines[i];
+        const short = line.replace(/^([^|]+?)\s*\|\s*\|\s*([^|]+)$/, '$1 | $2');
+        if (short !== line && parseTeamRoles([line]).some(r => !r.feature)) lines[i] = short;
+      }
+    }
   }
   // 文档：有变化时整组重写，放在原来第一个文档标签的位置
   const norm = ds => JSON.stringify((ds || []).map(d => [docKind(d.kind).k, d.name || '', d.url]).sort());
