@@ -1623,7 +1623,7 @@ function meetCard(m) {
   return `<div class="card meet-card" id="m-${m.id}" data-act="meet-open" data-id="${m.id}">
     <div class="card-main">
       <div class="meet-head"><span class="meet-name">${esc(m.title)}</span><span class="tag purple">${esc(m.type || '其他')}</span>${projectTag(m.project)}</div>
-      <div class="meet-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}${parties ? `　·　<span class="meet-parties">参与方　${esc(parties)}</span>` : ''}</div>
+      <div class="meet-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}${parties ? `　·　<span class="meet-parties">${esc(parties)}</span>` : ''}</div>
       ${m.summary ? `<div class="meet-preview">${esc(m.summary)}</div>` : ''}
     </div>
     ${meetActs(m)}
