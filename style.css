@@ -738,3 +738,19 @@ button.doc-btn { cursor: pointer; }
   .team-row .tag { gap:3px; }
   .team-row + .team-row { margin-top:5px; }
 }
+.merge-tip {background:var(--green-bg);color:var(--green);padding:2px 7px;border-radius:6px;font-size:12px}
+.merge-box .options {margin-top:6px;max-height:190px;overflow:auto}
+.merge-box label.opt {flex-direction:row;display:flex;gap:9px;align-items:center;margin:2px 0;padding:10px;border-radius:8px;cursor:pointer;font-size:14px;color:var(--text);line-height:1.5}
+.opt:has(:checked){background:var(--green-bg)}
+.opt:hover{box-shadow:inset 0 0 0 1px var(--line-2)}
+.opt input{accent-color:var(--green);margin:0;flex-shrink:0}
+.opt span:last-child{flex:1;overflow-wrap:anywhere}
+.merge-box .origin{font-size:15px;line-height:1.6;margin-bottom:16px}
+.merge-box small,.src-row small{color:var(--muted);font-size:12px;display:block;margin-bottom:3px}
+.src-row{display:flex;align-items:center;gap:14px}
+.src-row+.src-row{border-top:1px solid var(--line)}
+.src-row button:first-child{text-align:left;flex:1;padding:11px 0;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.src-row button:hover{color:var(--green)}
+.minor-act{font-size:12px;color:var(--muted)}
+.merge-box .acts .minor-act{margin-right:auto}
+.merge-box [hidden]{display:none!important}
