@@ -813,7 +813,8 @@ function meetingParties(m, review) {
   return prior.size === 1 ? [...prior][0] : review?.parties?.[m.id] || '';
 }
 function meetingTypeTag(m) {
-  return `<span class="tag purple">${esc(m.type || '其他')}</span>`;
+  const type = esc(String(m.type || '').trim() || '其他');
+  return `<span class="tag meet-type" data-type="${type}">${type}</span>`;
 }
 function reviewMeetingRow(m, r) {
   const parties = meetingParties(m, r);
@@ -1820,7 +1821,7 @@ function viewMeetings() {
     <div class="panel filters">
       <label class="search">${ICON.search}<input id="mq" placeholder="搜索会议名称、参与方、文档名、要点、结论…" value="${esc(ui.mq)}"></label>
       <select class="field" id="mProject">${projectOptions(ui.mProject, '全部项目')}</select>
-      <select class="field" id="mType"><option value="all">全部类型</option>${meetingTypes().map(t => `<option ${ui.mType === t ? 'selected' : ''}>${t}</option>`).join('')}</select>
+      <select class="field" id="mType"><option value="all">全部类型</option>${meetingTypes().map(t => `<option ${ui.mType === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
       <input class="field" type="date" id="mFrom" value="${esc(ui.mFrom)}"><span class="to">至</span><input class="field" type="date" id="mTo" value="${esc(ui.mTo)}">
       ${ui.mq || ui.mProject !== 'all' || ui.mType !== 'all' || ui.mFrom || ui.mTo ? '<button class="btn sm" data-act="meet-clear">清除筛选</button>' : ''}
     </div>
@@ -1876,7 +1877,7 @@ function meetCard(m) {
   const time = m.start ? ` ${esc(m.start)}${m.end ? '–' + esc(m.end) : ''}` : '';
   return `<div class="card meet-card" id="m-${m.id}" data-act="meet-open" data-id="${m.id}">
     <div class="card-main">
-      <div class="meet-head"><span class="meet-name">${esc(m.title)}</span><span class="tag purple">${esc(m.type || '其他')}</span>${projectTag(m.project)}</div>
+      <div class="meet-head"><span class="meet-name">${esc(m.title)}</span>${meetingTypeTag(m)}${projectTag(m.project)}</div>
       <div class="meet-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}${parties ? `　·　<span class="meet-parties">${esc(parties)}</span>` : ''}</div>
       ${m.summary ? `<div class="meet-preview">${esc(m.summary)}</div>` : ''}
     </div>
@@ -1927,7 +1928,7 @@ function openMeetingDetail(m) {
   openDialog(`<div class="detail" tabindex="-1" autofocus>
     <div class="d-head">
       <div class="d-main"><div class="d-title">${esc(m.title)}</div>
-        <div class="d-sub"><span class="d-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}</span><span class="tag purple">${esc(m.type || '其他')}</span>${projectTag(m.project)}</div>
+        <div class="d-sub"><span class="d-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}</span>${meetingTypeTag(m)}${projectTag(m.project)}</div>
         ${parties ? `<div class="d-sub meet-parties">参与方 ${teamTags(parties)}</div>${teamSummary(m)}` : ''}</div>
       ${meetActs(m)}
     </div>
@@ -2559,8 +2560,47 @@ function taskHistory(t) {
   return logOf(t).map((e, i, l) => `
       <div class="tl-item tl-${e.a}"><i></i><span class="mono">${fmtTime(e.t)}</span><b>${LOG_TEXT[e.a] || e.a}</b>${i ? `<em>${fmtDur(e.t - l[i - 1].t)}后</em>` : ''}</div>`).join('');
 }
+function taskNoteView(t) {
+  const note = t.note?.trim();
+  return `<h4><i></i>备注<button class="h4-btn" data-act="note-edit" data-id="${esc(t.id)}">${ICON.edit}${note ? '编辑备注' : '写备注'}</button></h4>
+    ${note ? `<div class="md">${renderMd(note)}</div>` : ''}`;
+}
+function editTaskNote(t) {
+  if (!t || t.deletedAt || taskOwner(t) !== t) return alert('待办已变更，请重新打开。');
+  const box = $('#taskNote'), original = t.note || '';
+  box.innerHTML = `<h4><i></i>备注</h4>
+    <textarea class="field" rows="3" aria-label="备注" placeholder="记录想法或结论，也可以粘贴图片"></textarea>
+    <div class="acts"><button class="btn sm" id="cancelNote">取消</button><button class="btn sm primary" id="saveNote">保存</button></div>`;
+  const area = $('textarea', box), save = $('#saveNote');
+  area.defaultValue = original;
+  area.focus();
+  area.setSelectionRange(area.value.length, area.value.length);
+  wireNoteImages(t, area, save);
+  const finish = current => {
+    box.innerHTML = taskNoteView(current);
+    loadRepoImages(box);
+    $('button', box).focus({ preventScroll: true });
+  };
+  $('#cancelNote').onclick = () => finish(findTask(t.id) || t);
+  save.onclick = () => {
+    // 同步或其他标签页可能替换整条记录，只更新当前待办的备注。
+    const current = findTask(t.id);
+    if (!current || current.deletedAt || taskOwner(current) !== current) return alert('待办已变更，请先复制备注再重新打开。');
+    if (area.value !== original && area.value !== (current.note || '')) {
+      if ((current.note || '') !== original && !confirm('其他地方修改了这条备注，确定用当前内容覆盖吗？')) return;
+      patch(current, { note: area.value });
+    }
+    finish(current);
+  };
+  area.onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save.click(); }
+  };
+}
 function openTaskDetail(t) {
   t = taskOwner(t);
+  // 勾选子任务或拆分关联待办会重绘详情，保留同一条待办的草稿和上传中的图片。
+  const draft = dlg.open && $('#taskNote textarea')?.closest('#taskNote');
   const [title, ...rest] = t.text.split('\n');
   const desc = rest.join('\n').trim();
   const sec = (h, body) => body ? `<div class="d-sec"><h4><i></i>${h}</h4>${body}</div>` : '';
@@ -2576,7 +2616,7 @@ function openTaskDetail(t) {
     ${sec('内容', desc && `<div class="md">${renderMd(desc)}</div>`)}
     <div class="d-sec"><h4><i></i>子任务${t.subs?.length ? `<span class="h4-n">${t.subs.filter(x => x.done).length}/${t.subs.length}</span>` : ''}<button class="h4-btn" data-act="sub-new" data-id="${t.id}">${ICON.plus}添加</button></h4>
       ${subList(t, Infinity, true)}<form class="d-add" id="subForm" data-id="${t.id}" autocomplete="off" hidden>${ICON.plus}<input name="text" placeholder="子任务内容，回车添加，Esc 取消"></form></div>
-    ${sec('备注', t.note?.trim() && `<div class="md">${renderMd(t.note.trim())}</div>`)}
+    <div class="d-sec" id="taskNote" data-id="${esc(t.id)}">${taskNoteView(t)}</div>
     ${sec('产出文档', docList(t.docs))}
     ${sourceTasks(t).map(x => sec('来源待办 · ' + esc(firstLine(x.text)),
       [x.note, ...(x.subs || []).map(s => (s.done ? '✓ ' : '○ ') + s.text)].filter(Boolean).map(s => `<div class="md">${renderMd(s)}</div>`).join('') + docList(x.docs))).join('')}
@@ -2584,7 +2624,16 @@ function openTaskDetail(t) {
     ${sec('变更记录', `<div class="timeline">${taskHistory(t)}</div>`)}
     </div>
   </div>`, null, 'detail-dlg');
-  dlg.onclick = e => { if (e.target === dlg) dlg.close(); };
+  if (draft && draft.dataset.id === t.id) $('#taskNote').replaceWith(draft);
+  dlg.onclick = e => {
+    const area = $('#taskNote textarea');
+    const leaving = e.target === dlg || e.target.closest('[data-act="task-edit"], [data-act="task-merge"], [data-act="meet-open"], [data-act="goto-task"], [data-act="doc-view"]');
+    if (area && leaving && area.value !== area.defaultValue && !confirm('备注尚未保存，确定放弃修改吗？')) {
+      e.stopPropagation();
+      return;
+    }
+    if (e.target === dlg) dlg.close();
+  };
   const subsBox = $('#dlg .subs.full');
   if (subsBox) sortable(subsBox, '.sub', ids => setSubs(t, reorder(t.subs, ids)));
   loadRepoImages($('#dlg .d-body'));
@@ -2598,7 +2647,8 @@ async function loadRepoImages(box) {
   }
 }
 // 在备注框里 ⌘V 粘贴图片：上传到数据仓库，在光标处插入图片
-function wireNoteImages(t, area) {
+function wireNoteImages(t, area, saveButton) {
+  let pending = 0;
   area.addEventListener('paste', async e => {
     const img = [...(e.clipboardData?.files || [])].find(f => f.type.startsWith('image/'));
     if (!img) return;
@@ -2609,12 +2659,18 @@ function wireNoteImages(t, area) {
     const mark = `![上传中…](${stamp})`, at = area.selectionStart;
     area.setRangeText(mark, at, area.selectionEnd, 'end');
     toast('图片上传中…');
+    pending++;
+    if (saveButton) saveButton.disabled = true;
     try {
       const r = await gh('PUT', { message: `workbench: 上传 ${path}`, content: await fileB64(img), branch: cfg().branch || 'main' }, path);
       if (!r.ok) throw new Error(await ghError(r));
       area.value = area.value.replace(mark, `![图片](${encodeURI(path)})`);
       toast('图片已插入备注，保存后生效');
     } catch (err) { area.value = area.value.replace(mark, ''); toast('图片上传失败：' + err.message); }
+    finally {
+      pending--;
+      if (saveButton) saveButton.disabled = pending > 0;
+    }
   });
 }
 
@@ -3092,6 +3148,7 @@ document.addEventListener('click', e => {
     }
     case 'split-source': splitSource(findTask(id)); break;
     case 'task-open': openTaskDetail(findTask(id)); break;
+    case 'note-edit': editTaskNote(findTask(id)); break;
     case 'task-edit': editTask(findTask(id)); break;
     case 'task-next': newNextTask(findTask(id)); break;
     case 'meet-open': openMeetingDetail(findMeet(id)); break;
@@ -3242,6 +3299,7 @@ document.addEventListener('keydown', e => {
   // 会议详情里新建待办时，Esc 只收起输入行，不关整个窗口
   if (e.key === 'Escape' && e.target.closest?.('#subForm')) { e.preventDefault(); e.target.value = ''; e.target.form.hidden = true; return; }
   if (e.key === 'Escape' && e.target.closest?.('#meetTodoForm')) { e.preventDefault(); e.target.value = ''; e.target.form.hidden = true; return; }
+  if (e.key === 'Escape' && !e.isComposing && dlg.open && $('#cancelNote')) { e.preventDefault(); $('#cancelNote').click(); return; }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || dlg.open;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if (!dlg.open) openSearch(); return; }
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
