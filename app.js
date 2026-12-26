@@ -183,16 +183,49 @@ function addTask(text, opts = {}) {
   if (!opts.silent) commit();
   return t;
 }
-function setStatus(t, status) {
+// 先更新记录，再由调用方一次性提交整组，避免同步到中间状态。
+function recordStatus(t, status, at = now()) {
   if (status === t.status) return;
   const a = status === 'done' ? 'done' : status === 'todo' ? 'pause' : t.status === 'done' ? 'reopen' : 'start';
-  const f = { status, log: withLog(t, a) };
-  if (status === 'doing') { f.startedAt = t.startedAt || now(); f.doneAt = 0; }
-  if (status === 'done') { f.doneAt = now(); f.startedAt = t.startedAt || now(); }
-  if (status === 'todo') { f.startedAt = 0; f.doneAt = 0; }
-  patch(t, f);
+  Object.assign(t, {
+    log: withLog(t, a, at), status, u: now(),
+    startedAt: status === 'todo' ? 0 : t.startedAt || at,
+    doneAt: status === 'done' ? at : 0,
+  });
 }
-function completeTask(t) { setStatus(t, 'done'); toast('已完成 🎉'); }
+function setStatus(t, status) {
+  if (status === t.status) return;
+  const children = sourceTasks(t), at = now();
+  // 外层完成或整组重开。暂停不会抹去已勾选的进度。
+  if (children.length && (status === 'done' || t.status === 'done')) {
+    t.ownDoneAt = status === 'done' ? at : 0;
+    for (const part of children) recordStatus(part, status === 'done' ? 'done' : 'todo', at);
+  }
+  recordStatus(t, status, at);
+  commit();
+}
+function completeTask(t) {
+  if (!sourceTasks(t).length) {
+    setStatus(t, 'done');
+    toast('已完成 🎉');
+    return;
+  }
+  const items = groupItems(t);
+  const before = items.map(({id, status, log, startedAt, doneAt, ownDoneAt}) =>
+    ({id, status, log, startedAt, doneAt, ownDoneAt}));
+  setStatus(t, 'done');
+  const versions = items.map(x => x.u);
+  toast(`已完成全部 ${items.length} 项`, () => {
+    const current = before.map(x => findTask(x.id));
+    if (current.some((x,i) => !x || x.u !== versions[i] || taskOwner(x) !== current[0]) ||
+        groupItems(current[0]).length !== current.length) {
+      toast('待办已更新，无法撤销本次完成');
+      return;
+    }
+    current.forEach((x, i) => Object.assign(x, before[i], { u: now() }));
+    commit();
+  });
+}
 // 进行中卡片上的 📄+：只用来添加产出文档，可以是飞书链接，也可以是本地文件（上传到数据仓库）
 function addOutputDoc(t, mode = 'link') {
   const row = docRow({}).replace(/^<div class="doc-row">|<button type="button" class="ib del"[\s\S]*$/g, '');
@@ -1178,16 +1211,96 @@ function mergeHint(t) {
   return db.tasks.some(x => (x.createdAt < t.createdAt || (x.createdAt === t.createdAt && x.id < t.id)) && canMergeInto(t,x) && mergeScore(t,x) >= .45) ?
     `<button class="merge-tip" data-act="task-merge" data-id="${t.id}">可能重复</button>`:'';
 }
-function meetingSources(t){
-  const list=mergeParts(t);
-  if(!list.length)return '';
-  return `<div class="d-sec"><h4><i></i>来源会议<span class="h4-n">${new Set(list.map(x=>x.meeting)).size}</span>
-    ${t.meeting && !sourceTasks(t).length? `<button class="h4-btn" data-act="task-merge" data-id="${t.id}">归入已有待办</button>`:''}</h4>
-    ${list.map(x=>{
-      const m=findMeet(x.meeting);
-      const caption = m && !m.deletedAt ? mdSlash(parseYmd(m.date)) + "　" + esc(m.title) + " ↗" : "原会议已删除";
-      return `<div class="src-row"><button ${m && !m.deletedAt ? `data-act="meet-open" data-id="${m.id}"` : "disabled"}><small>${caption}</small>${esc(x.todo||x.text)}</button>
-      ${x!==t?`<button class="minor-act" data-act="split-source" data-id="${x.id}">拆分</button>`:''}</div>`;
+// 主记录的 status 表示整组进度，ownDoneAt 只表示它原来那一项。
+// 其余记录保留自己的状态。计数按待办 id，包含手动创建的主项和同一会议的多条原文。
+const groupItems = root => [root, ...sourceTasks(root)];
+function itemDone(item, root) {
+  return root.status === 'done' || (item === root ? !!root.ownDoneAt : item.status === 'done');
+}
+function itemStatus(item) {
+  const root = taskOwner(item);
+  if (!sourceTasks(root).length) return item.status;
+  return itemDone(item, root) ? 'done' : item.status;
+}
+function groupProgress(root) {
+  const items = groupItems(root);
+  return { count: items.filter(x => itemDone(x, root)).length, total: items.length };
+}
+// 旧版只标记了整组完成。仅在需要改变成员或单项状态时补齐，浏览时不写数据。
+function preserveCompletedItems(root) {
+  if (root.status !== 'done') return;
+  const at = root.doneAt || root.u || now();
+  root.ownDoneAt ||= at;
+  for (const item of sourceTasks(root)) recordStatus(item, 'done', at);
+}
+function toggleGroupItem(input) {
+  const root = findTask(input.dataset.root), item = findTask(input.dataset.id);
+  if (!root || !item || root.deletedAt || item.deletedAt || taskOwner(item) !== root || !sourceTasks(root).length) {
+    dlg.close();
+    toast('待办已变更，请重新打开');
+    return;
+  }
+  const at = now();
+  preserveCompletedItems(root);
+  if (item === root) root.ownDoneAt = input.checked ? at : 0;
+  else recordStatus(item, input.checked ? 'done' : 'todo', at);
+  const allDone = root.ownDoneAt && sourceTasks(root).every(x => x.status === 'done');
+  recordStatus(root, allDone ? 'done' : 'doing', at);
+  root.u = now();
+  commit();
+
+  // 只替换进度相关的内容，避免打断连续勾选或清空正在输入的子任务。
+  const section = input.closest('.group-items');
+  const { count, total } = groupProgress(root);
+  $('.h4-n', section).textContent = count + '/' + total;
+  const badge = $('.d-head .d-st', dlg);
+  badge.className = 'd-st ' + ST_CLASS[root.status];
+  badge.textContent = STATUS[root.status];
+  $('.timeline', dlg).innerHTML = taskHistory(root);
+}
+function splitSource(item) {
+  const root = item && taskOwner(item);
+  if (!root || root === item || root.deletedAt || item.deletedAt) return;
+  preserveCompletedItems(root);
+  const remaining = sourceTasks(root).filter(x => x !== item);
+  // 多端合并可能产生多层关系。拆出单条时，其下的其他项留在原组。
+  for (const x of remaining) {
+    if (x.mergedInto === item.id) Object.assign(x, { mergedInto: root.id, u: now() });
+  }
+  Object.assign(item, { mergedInto: null, independent: true, u: now() });
+  if (root.ownDoneAt && remaining.every(x => x.status === 'done')) {
+    recordStatus(root, 'done', Math.max(root.ownDoneAt, ...remaining.map(x => x.doneAt || 0)));
+  }
+  if (!remaining.length) {
+    delete root.ownDoneAt;
+    delete root.mergeOriginal;
+  }
+  root.u = now();
+  commit();
+  openTaskDetail(root);
+}
+function progressTag(t) {
+  const { count, total } = groupProgress(t);
+  return `<button class="merge-progress" data-act="task-open" data-id="${t.id}" title="查看关联待办" aria-label="关联待办已完成 ${count} 项，共 ${total} 项">
+    ${count}/${total}<i><span style="width:${100*count/total}%"></span></i></button>`;
+}
+function meetingSources(t) {
+  const grouped = sourceTasks(t).length > 0;
+  if (!grouped && !t.meeting) return '';
+  const items = groupItems(t).sort((a,b) => a.createdAt - b.createdAt);
+  const { count, total } = groupProgress(t);
+  const header = grouped
+    ? `关联待办<span class="h4-n" aria-live="polite">${count}/${total}</span><button class="h4-btn" data-act="manage-merge" aria-expanded="false">管理合并</button>`
+    : `来源会议<span class="h4-n">1</span><button class="h4-btn" data-act="task-merge" data-id="${t.id}">归入已有待办</button>`;
+  return `<div class="d-sec ${grouped?'group-items':''}"><h4><i></i>${header}</h4>
+    ${items.map(x => {
+      const m = findMeet(x.meeting), linked = m && !m.deletedAt;
+      const caption = linked ? mdSlash(parseYmd(m.date)) + '　' + esc(m.title) + ' ↗' : x.meeting ? '原会议已删除' : '手动添加';
+      const text = esc(x.todo || x.mergeOriginal || x.text);
+      return `<div class="src-row">
+        ${grouped ? `<input type="checkbox" data-act="merge-check" data-root="${t.id}" data-id="${x.id}" aria-label="${text}" ${itemDone(x,t)?'checked':''}>` : ''}
+        <button class="src-link" ${linked ? `data-act="meet-open" data-id="${m.id}"` : 'disabled'}><small>${caption}</small><span>${text}</span></button>
+        ${x!==t ? `<button class="minor-act" data-act="split-source" data-id="${x.id}">拆分</button>` : ''}</div>`;
     }).join('')}</div>`;
 }
 function openMerge(t){
@@ -1212,12 +1325,19 @@ function openMerge(t){
       patch(t,{parent:target.id,independent:true});toast('已关联为后续待办');return;
     }
     if (target.status === 'done' && fd.get('mode') !== 'resume') return false;
+    preserveCompletedItems(target);
     if (target.meeting && !target.todo) target.todo = target.text;
+    if (!target.meeting) target.mergeOriginal ||= target.text;
     target.mergedTitle = true;
     Object.assign(t,{mergedInto:target.id,u:now()});
     target.text=joinTask(fd.get('title').trim(),taskBody(target));
+    // 归入一条新待办时，保留此前已经完成的各项。显式重开两条已完成待办时重开主项。
+    if (target.status === 'done' && t.status === 'done') target.ownDoneAt = 0;
+    if (target.status === 'done' || (target.status === 'todo' && t.status !== 'todo')) {
+      recordStatus(target, 'doing');
+    }
     target.u=now();
-    if(target.status==='done')setStatus(target,'doing');else commit();
+    commit();
     openTaskDetail(target);return false;
   });
   const list=$('.options',dlg), q=$('[type=search]',dlg), title=$('[name=title]',dlg), ok=$('#mergeOK');
@@ -1247,7 +1367,7 @@ function relTags(t) {
   const parent = t.parent && findTask(t.parent);
   const kids = db.tasks.filter(x => x.parent === t.id && !x.deletedAt);
   const meeting = t.meeting && db.meetings.find(m => m.id === t.meeting && !m.deletedAt);
-  return (sourceTasks(t).length ? `<span class="rel" data-act="task-open" data-id="${t.id}">↳ ${new Set(mergeParts(t).map(x=>x.meeting)).size} 场会议</span>` : meeting ? `<span class="rel" data-act="meet-open" data-id="${meeting.id}" title="来自会议：${esc(meeting.title)}">↳ 会议：${esc(meeting.title)}</span>` : '')
+  return (sourceTasks(t).length ? `<span class="rel" data-act="task-open" data-id="${t.id}">${new Set(mergeParts(t).map(x=>x.meeting)).size} 场会议</span>${progressTag(t)}` : meeting ? `<span class="rel" data-act="meet-open" data-id="${meeting.id}" title="来自会议：${esc(meeting.title)}">↳ 会议：${esc(meeting.title)}</span>` : '')
     + (parent ? `<span class="rel" data-act="goto-task" data-id="${parent.id}" title="上一步：${esc(parent.text)}">↳ 接：${esc(firstLine(parent.text))}</span>` : '')
     + (kids.length ? `<span class="rel" data-act="goto-task" data-id="${kids[kids.length - 1].id}" title="后续任务：\n${esc(kids.map(k => firstLine(k.text)).join('\n'))}">→ 后续 ${kids.length}</span>` : '');
 }
@@ -1317,19 +1437,20 @@ function viewBoard() {
       ${subList(t, 4)}
       <div class="card-meta">${ui.project === 'all' ? projectTag(t.project) : ''}${subTag(t)}${dueTag(t)}${relTags(t)}${mergeHint(t)}${t.docs?.length ? `<span class="card-docs">${docBtns(t.docs, ' sm')}</span>` : ''}<span class="card-time">${t.status === 'todo' ? '创建 ' + shortTime(t.createdAt) : '开始 ' + shortTime(t.startedAt)}</span></div>`;
   // 操作按钮放在卡片右侧，不单独占一行；进行中卡片为「完成」+ 一排小图标
+  const finishLabel = t => sourceTasks(t).length ? '全部完成' : '完成';
   const card = t => t.status === 'todo' ? `
     <div class="card todo-card" id="t-${t.id}">
       <div class="card-main">${cardBody(t)}</div>
       <div class="card-side">
         <button class="start-btn" data-act="task-start" data-id="${t.id}" title="开始：移到「进行中」，开始计工时">${ICON.play}<span class="lbl">开始</span></button>
-        <button class="start-btn alt" data-act="task-done" data-id="${t.id}" title="完成：跳过「进行中」直接完成，适合马上就能做完的事">${ICON.check}<span class="lbl">完成</span></button>
+        <button class="start-btn alt" data-act="task-done" data-id="${t.id}" title="${sourceTasks(t).length ? '完成全部关联待办' : '完成：跳过「进行中」直接完成，适合马上就能做完的事'}" aria-label="${finishLabel(t)}">${ICON.check}<span class="lbl">${finishLabel(t)}</span></button>
         <button class="icon-btn" data-act="task-edit" data-id="${t.id}" title="编辑（删除也在里面）">${ICON.edit}</button>
       </div>
     </div>` : `
     <div class="card todo-card doing-card" id="t-${t.id}">
       <div class="card-main">${cardBody(t)}</div>
       <div class="card-side stack">
-        <button class="start-btn" data-act="task-done" data-id="${t.id}" title="完成">${ICON.check}<span class="lbl">完成</span></button>
+        <button class="start-btn" data-act="task-done" data-id="${t.id}" title="${finishLabel(t)}">${ICON.check}<span class="lbl">${finishLabel(t)}</span></button>
         <div class="side-icons">
           <button class="icon-btn back" data-act="task-back" data-id="${t.id}" title="回退到未完成">${ICON.undo}</button>
           <button class="icon-btn go" data-act="task-next" data-id="${t.id}" title="新建关联任务（下一步）">${ICON.arrow}</button>
@@ -1377,7 +1498,7 @@ function viewBoard() {
             ${ui.project === 'all' ? projectTag(t.project) : ''}${relTags(t)}${t.docs?.length ? `<span class="card-docs">${docBtns(t.docs, ' sm')}</span>` : ''}
           </div>
           <div class="card-foot">
-            <button class="reopen-btn" data-act="task-reopen" data-id="${t.id}">重新打开</button>
+            <button class="reopen-btn" data-act="task-reopen" data-id="${t.id}">${sourceTasks(t).length ? "全部重新打开" : "重新打开"}</button>
             <button class="icon-btn go" data-act="task-next" data-id="${t.id}" title="新建关联任务（下一步）">${ICON.arrow}</button>
             <button class="icon-btn" data-act="task-edit" data-id="${t.id}" title="编辑（删除也在里面）">${ICON.edit}</button>
           </div>
@@ -1716,12 +1837,12 @@ function allDocs() {
     const e = map.get(d.url) || map.set(d.url, { ...d, srcs: [], ts: 0 }).get(d.url);
     e.srcs.push(src); e.ts = Math.max(e.ts, src.ts);
   };
-  db.tasks.filter(t => !t.deletedAt).forEach(t => (t.docs || []).forEach(d => add(d, { kind: 'task', id: t.id, label: firstLine(t.text), done: t.status === 'done', project: t.project, ts: d.at || t.doneAt || t.startedAt || t.createdAt })));
+  db.tasks.filter(t => !t.deletedAt).forEach(t => (t.docs || []).forEach(d => add(d, { kind: 'task', id: t.id, label: firstLine(t.text), done: itemStatus(t) === 'done', project: t.project, ts: d.at || t.doneAt || t.startedAt || t.createdAt })));
   // 任务的备注（过程中的想法、产出）也列进来，标题取备注里第一句文字
   db.tasks.filter(t => !t.deletedAt && t.note?.trim()).forEach(t => {
     const first = t.note.trim().split('\n').map(l => l.trim()).find(l => l && !/^!\[/.test(l)) || '（图片）';
     add({ kind: 'note', url: 'note:' + t.id, task: t.id, name: first.replace(/^(?:[-*•#]+|\d+[.、)）])\s*|\*\*/g, '') },
-      { kind: 'task', id: t.id, label: firstLine(t.text), done: t.status === 'done', project: t.project, ts: t.doneAt || t.u });
+      { kind: 'task', id: t.id, label: firstLine(t.text), done: itemStatus(t) === 'done', project: t.project, ts: t.doneAt || t.u });
   });
   return [...map.values()].sort((a, b) => b.ts - a.ts);
 }
@@ -1799,7 +1920,7 @@ function openMeetingDetail(m) {
   const d = parseYmd(m.date);
   const time = m.start ? ` ${esc(m.start)}${m.end ? '–' + esc(m.end) : ''}` : '';
   const mine = db.tasks.filter(t => t.meeting === m.id && !t.deletedAt).sort((a, b) => a.createdAt - b.createdAt).filter(t => !taskOwner(t).deletedAt)
-    .map(t => ({...t, id: taskOwner(t).id, status: taskOwner(t).status, text: t.mergedTitle && t.todo ? t.todo : t.text}));
+    .map(t => ({...t, id: taskOwner(t).id, status: itemStatus(t), text: t.mergedTitle && t.todo ? t.todo : t.text}));
   const sec = (title, body) => body ? `<div class="d-sec"><h4><i></i>${title}</h4>${body}</div>` : '';
   const text = v => v ? `<div class="md">${renderMd(v)}</div>` : '';
   // tabindex + autofocus：打开时焦点落在窗口本身，不让第一个文档按钮出现焦点框
@@ -2434,6 +2555,10 @@ function setSubs(t, subs) {
   dlg.scrollTop = top;
   if (adding) { $('#subForm').hidden = false; $('#subForm input').focus(); }
 }
+function taskHistory(t) {
+  return logOf(t).map((e, i, l) => `
+      <div class="tl-item tl-${e.a}"><i></i><span class="mono">${fmtTime(e.t)}</span><b>${LOG_TEXT[e.a] || e.a}</b>${i ? `<em>${fmtDur(e.t - l[i - 1].t)}后</em>` : ''}</div>`).join('');
+}
 function openTaskDetail(t) {
   t = taskOwner(t);
   const [title, ...rest] = t.text.split('\n');
@@ -2456,8 +2581,7 @@ function openTaskDetail(t) {
     ${sourceTasks(t).map(x => sec('来源待办 · ' + esc(firstLine(x.text)),
       [x.note, ...(x.subs || []).map(s => (s.done ? '✓ ' : '○ ') + s.text)].filter(Boolean).map(s => `<div class="md">${renderMd(s)}</div>`).join('') + docList(x.docs))).join('')}
     ${sec('关联', [parent && `<div class="d-todo" data-act="goto-task" data-id="${parent.id}"><span class="d-todo-text">上一步：${esc(firstLine(parent.text))}</span>${ICON.arrow}</div>`].filter(Boolean).join(''))}
-    ${sec('变更记录', `<div class="timeline">${logOf(t).map((e, i, l) => `
-      <div class="tl-item tl-${e.a}"><i></i><span class="mono">${fmtTime(e.t)}</span><b>${LOG_TEXT[e.a] || e.a}</b>${i ? `<em>${fmtDur(e.t - l[i - 1].t)}后</em>` : ''}</div>`).join('')}</div>`)}
+    ${sec('变更记录', `<div class="timeline">${taskHistory(t)}</div>`)}
     </div>
   </div>`, null, 'detail-dlg');
   dlg.onclick = e => { if (e.target === dlg) dlg.close(); };
@@ -2960,7 +3084,13 @@ document.addEventListener('click', e => {
     case 'toggle-meet-more': ui.meetMore = !ui.meetMore; saveUi(); render(); $('#meetInput').focus(); break;
     case 'fold': ui[el.dataset.key] = !ui[el.dataset.key]; saveUi(); render(); break;
     case 'task-merge': openMerge(findTask(id));break;
-    case 'split-source': {const t=findTask(id), main=taskOwner(t);patch(t,{mergedInto:null,independent:true});openTaskDetail(main);toast('已拆分为独立待办');break;}
+    case 'manage-merge': {
+      const show = el.closest('.group-items').classList.toggle('managing');
+      el.setAttribute('aria-expanded', String(show));
+      el.textContent = show ? '收起' : '管理合并';
+      break;
+    }
+    case 'split-source': splitSource(findTask(id)); break;
     case 'task-open': openTaskDetail(findTask(id)); break;
     case 'task-edit': editTask(findTask(id)); break;
     case 'task-next': newNextTask(findTask(id)); break;
@@ -3026,6 +3156,7 @@ document.addEventListener('pointerup', () => {
 
 document.addEventListener('change', e => {
   const el = e.target;
+  if (el.dataset.act === 'merge-check') return toggleGroupItem(el);
   if (el.dataset.act === 'sub-toggle') {
     const t = findTask(el.dataset.id);
     return setSubs(t, (t.subs || []).map(x => x.id === el.dataset.sub ? { ...x, done: el.checked } : x));

@@ -749,8 +749,22 @@ button.doc-btn { cursor: pointer; }
 .merge-box small,.src-row small{color:var(--muted);font-size:12px;display:block;margin-bottom:3px}
 .src-row{display:flex;align-items:center;gap:14px}
 .src-row+.src-row{border-top:1px solid var(--line)}
-.src-row button:first-child{text-align:left;flex:1;padding:11px 0;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
-.src-row button:hover{color:var(--green)}
+.src-row .src-link{text-align:left;flex:1;padding:11px 0;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.src-row button:enabled:hover{color:var(--green)}
 .minor-act{font-size:12px;color:var(--muted)}
 .merge-box .acts .minor-act{margin-right:auto}
 .merge-box [hidden]{display:none!important}
+
+/* 合并待办：会议数和关联事项进度分别显示。 */
+.merge-progress { display: inline-flex; gap: 5px; align-items: center; font: 12px/18px var(--mono); color: var(--green); }
+.merge-progress i { width: 40px; height: 4px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.merge-progress i span { display: block; height: 100%; background: var(--green); }
+.group-items .src-row input { flex: none; margin: 0; width: 16px; height: 16px; accent-color: var(--green); cursor: pointer; }
+.group-items .src-row input:checked + .src-link > span { text-decoration: line-through; color: var(--muted); }
+.group-items .src-link:disabled { cursor: default; }
+.group-items .minor-act { flex: none; padding: 5px; }
+.group-items:not(.managing) .minor-act { display: none; }
+@media (max-width: 600px) {
+  .group-items .src-row { gap: 9px; }
+  .group-items .src-row input { width: 19px; height: 19px; }
+}
