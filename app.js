@@ -48,6 +48,7 @@ const ICON = {
   grid: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h1M12 9h4M8 15h1M12 15h4"/></svg>',
   docAdd: '<svg viewBox="0 0 24 24"><path d="M13 3H7v18h7"/><path d="M13 3l6 6v4M13 3v6h6M18 15v6M15 18h6"/></svg>',
   note: '<svg viewBox="0 0 24 24"><path d="M14 4H5v16h14v-7"/><path d="M18 3l3 3-8 8-3.5.5L10 11z"/></svg>',
+  result: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.8"/><path d="M8 12l2.7 2.7 5.6-5.5"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>',
 };
 
@@ -91,6 +92,7 @@ function docKindOf(name) {
   return 'other';
 }
 const STATUS = { todo: '未完成', doing: '进行中', done: '已完成' };
+const OUTPUT_TYPES = { all: '全部', result: '结论', file: '文档', memo: '备忘' };
 const COLLECTIONS = ['projects', 'tasks', 'meetings', 'needs', 'reviews'];
 
 // 每条记录都带 u（最后修改时间），删除只打 deletedAt 标记，多端合并时逐条取较新的版本
@@ -110,8 +112,12 @@ const ui = Object.assign({
   project: 'all', tab: 'board', more: false, doneOpen: false, delOpen: false,
   calMode: 'week', calDate: today(), meetMore: false,
   mq: '', mProject: 'all', mType: 'all', mFrom: '', mTo: '',
-  dq: '', dKind: 'all',
+  dq: '', dKind: 'all', dGroup: 'all',
 }, load(LS_UI, {}));
+// 兼容原来的文档类型筛选。「任务备注」已拆为结论和备忘。
+if (!Object.hasOwn(OUTPUT_TYPES, ui.dGroup)) ui.dGroup = 'all';
+if (DOC_KINDS.some(k => k.k === ui.dKind)) ui.dGroup = 'file';
+else ui.dKind = 'all';
 // 旧版可能记住了已撤下的周会筛选，避免留下无法取消的筛选条件。
 if (['周会', '其他周会'].includes(ui.mType)) ui.mType = 'all';
 const saveUi = () => store(LS_UI, ui);
@@ -181,6 +187,7 @@ function addTask(text, opts = {}) {
     status: 'todo', due: opts.due || '', note: opts.note || '', parent: opts.parent || '', meeting: opts.meeting || '',
     createdAt: opts.createdAt || now(), startedAt: 0, doneAt: 0, deletedAt: 0, u: now(),
   };
+  if (t.note.trim()) t.noteAt = t.u;
   t.log = [{ a: 'create', t: t.createdAt }];
   db.tasks.push(t);
   if (!opts.silent) commit();
@@ -1868,44 +1875,101 @@ function viewMeetings() {
     <div class="meet-list">${list.map(meetCard).join('') || '<div class="panel empty">没有符合条件的会议记录</div>'}</div>`;
 }
 
-/* ----- 文档 ----- */
-// 任务的产出文档汇总在一处，按添加 / 完成时间倒序；同一个链接只列一次，来源合并
+/* ----- 工作产出 ----- */
+// 分类只描述这条备注。没有手动分类时，按合并组里各自的实际完成状态判断。
+function noteClass(t) {
+  if (t.noteClass === 'result' || t.noteClass === 'memo') return t.noteClass;
+  return itemStatus(t) === 'done' ? 'result' : 'memo';
+}
+function noteFields(t, note) {
+  if (note === (t.note || '')) return {};
+  return note.trim() ? { note, noteAt: now() } : { note: '', noteAt: 0, noteClass: '' };
+}
+function noteClassSelect(t) {
+  const type = noteClass(t);
+  return `<span class="note-class output-${type}"><select data-note-class="${esc(t.id)}" aria-label="备注分类" title="调整分类">
+    ${['result', 'memo'].map(k => `<option value="${k}" ${type === k ? 'selected' : ''}>${OUTPUT_TYPES[k]}</option>`).join('')}
+    </select>${ICON.down}</span>`;
+}
+function changeNoteClass(el) {
+  const t = findTask(el.dataset.noteClass);
+  if (!t || t.deletedAt || !t.note?.trim() || taskOwner(t).id !== $('#taskNote')?.dataset.id) {
+    el.disabled = true;
+    return alert('待办已变更，请重新打开。');
+  }
+  // 单独改分类不改变原文和列表中的记录时间。
+  patch(t, { noteClass: el.value, noteAt: t.noteAt || t.u || t.createdAt });
+  el.parentElement.className = 'note-class output-' + noteClass(t);
+}
+
+// 每条备注独立展示，同一份文档保留所有关联待办。
 function allDocs() {
-  const map = new Map();
-  const add = (d, src) => {
-    const e = map.get(d.url) || map.set(d.url, { ...d, srcs: [], ts: 0 }).get(d.url);
-    e.srcs.push(src); e.ts = Math.max(e.ts, src.ts);
-  };
-  db.tasks.filter(t => !t.deletedAt).forEach(t => (t.docs || []).forEach(d => add(d, { kind: 'task', id: t.id, label: firstLine(t.text), done: itemStatus(t) === 'done', project: t.project, ts: d.at || t.doneAt || t.startedAt || t.createdAt })));
-  // 任务的备注（过程中的想法、产出）也列进来，标题取备注里第一句文字
-  db.tasks.filter(t => !t.deletedAt && t.note?.trim()).forEach(t => {
-    const first = t.note.trim().split('\n').map(l => l.trim()).find(l => l && !/^!\[/.test(l)) || '（图片）';
-    add({ kind: 'note', url: 'note:' + t.id, task: t.id, name: first.replace(/^(?:[-*•#]+|\d+[.、)）])\s*|\*\*/g, '') },
-      { kind: 'task', id: t.id, label: firstLine(t.text), done: itemStatus(t) === 'done', project: t.project, ts: t.doneAt || t.u });
-  });
-  return [...map.values()].sort((a, b) => b.ts - a.ts);
+  const files = new Map(), notes = [];
+  for (const t of db.tasks) {
+    if (t.deletedAt || taskOwner(t).deletedAt) continue;
+    const source = { id: t.id, label: firstLine(t.text), project: t.project };
+    for (const d of t.docs || []) {
+      const key = d.url || d.path;
+      if (!key) continue;
+      if (!files.has(key)) files.set(key, { ...d, group: 'file', kind: docKind(d.kind).k, srcs: [], ts: 0 });
+      const entry = files.get(key);
+      if (!entry.srcs.some(s => s.id === t.id)) entry.srcs.push(source);
+      entry.ts = Math.max(entry.ts, d.at || t.doneAt || t.startedAt || t.createdAt);
+    }
+    if (t.note?.trim()) notes.push({
+      group: noteClass(t), name: source.label, note: t.note, srcs: [source],
+      ts: t.doneAt || t.noteAt || t.u || t.createdAt,
+    });
+  }
+  return [...files.values(), ...notes].sort((a, b) => b.ts - a.ts);
+}
+function outputCard(d) {
+  const file = d.group === 'file', src = d.srcs[0], label = OUTPUT_TYPES[d.group];
+  const icon = file ? ICON.doc : d.group === 'result' ? ICON.result : ICON.note;
+  const tag = file && docKind(d.kind).tag;
+  const format = d.path ? '本地文件' : tag && !d.name?.toUpperCase().includes(tag) ? tag : '';
+  const name = esc(d.name || (file ? '文档' : '未命名待办'));
+  const url = file && !d.path && safeLink(d.url);
+  const action = d.path ? `data-act="doc-view" data-path="${esc(d.path)}"` : `data-act="task-open" data-id="${esc(src.id)}"`;
+  const title = url
+    ? `<a class="output-title" href="${esc(url)}" target="_blank" rel="noopener">${name}</a>`
+    : `<button class="output-title" ${action}>${name}</button>`;
+  const detail = file
+    ? `<div class="output-origin">来自 ${d.srcs.map(s => `<button data-act="task-open" data-id="${esc(s.id)}">${esc(s.label)}</button>`).join('、')}</div>`
+    : `<div class="output-excerpt">${esc(d.note.trim().replace(/!\[[^\]\n]*\]\([^)]*\)/g, '[图片]').replace(/^#{1,6}[ \t]+/gm, '').replace(/\*\*([^\n*]+)\*\*/g, '$1'))}</div>`;
+  return `<article class="card output-card output-${d.group}">
+    <button class="output-badge" data-act="output-filter" data-type="${d.group}" title="筛选${label}">${icon}${label}</button>
+    <div class="output-body">
+      <div class="output-heading">${title}${format ? `<span class="output-format">${esc(format)}</span>` : ''}</div>
+      ${detail}
+    </div>
+    <time title="${fmtTime(d.ts)}">${mdSlash(d.ts)}</time>
+    <span class="output-go" aria-hidden="true">${url ? ICON.jump : d.path ? ICON.doc : ICON.right}</span>
+  </article>`;
 }
 function viewDocs() {
   const q = ui.dq.trim().toLowerCase();
-  const list = allDocs()
-    .filter(d => ui.project === 'all' || d.srcs.some(s => s.project === ui.project))
-    .filter(d => ui.dKind === 'all' || (d.kind === 'note' ? ui.dKind === 'note' : docKind(d.kind).k === ui.dKind))
-    .filter(d => !q || [d.name, ...d.srcs.map(s => s.label)].some(v => (v || '').toLowerCase().includes(q)));
-  return `
-    <div class="panel filters">
-      <label class="search">${ICON.search}<input id="dq" placeholder="搜索文档名、任务…" value="${esc(ui.dq)}"></label>
-      <select class="field" id="dKind"><option value="all">全部类型</option>${DOC_KINDS.map(k => `<option value="${k.k}" ${ui.dKind === k.k ? 'selected' : ''}>${k.label}</option>`).join('')}<option value="note" ${ui.dKind === 'note' ? 'selected' : ''}>任务备注</option></select>
-      ${ui.dq || ui.dKind !== 'all' ? '<button class="btn sm" data-act="doc-clear">清除筛选</button>' : ''}
-    </div>
-    <p class="list-meta">共 <span class="mono">${list.length}</span> 个产出文档</p>
-    <div class="doc-list">${list.map(d => `<div class="card doc-item">
-      ${d.kind === 'note' ? `<button type="button" class="doc-btn" data-act="task-open" data-id="${d.task}" title="任务备注：打开任务查看">${ICON.note}</button>` : docBtn(d)}
-      <div class="card-main">
-        <div class="doc-name">${esc(d.name || '文档')}</div>
-        <div class="card-meta">${ui.project === 'all' ? projectTag(d.srcs.find(s => s.project)?.project) : ''}${d.srcs.map(s =>
-          `<span class="rel" data-act="task-open" data-id="${s.id}">${esc(s.label)}${s.done ? ' ✓' : ' · 进行中'}</span>`).join('')}<span class="card-time">${mdSlash(d.ts)}</span></div>
+  const list = allDocs().filter(d => d.srcs.some(inScope));
+  const counts = { all: 0, result: 0, file: 0, memo: 0 };
+  const shown = list.filter(d => {
+    if (q && ![d.name, d.note, ...d.srcs.map(s => s.label)].some(v => v?.toLowerCase().includes(q))) return false;
+    counts.all++; counts[d.group]++;
+    return (ui.dGroup === 'all' || d.group === ui.dGroup) && (ui.dKind === 'all' || d.kind === ui.dKind);
+  });
+  const kinds = DOC_KINDS.filter(k => k.k === ui.dKind || list.some(d => d.kind === k.k));
+  const empty = q || ui.dGroup !== 'all'
+    ? '没有符合条件的产出　<button class="btn sm" data-act="doc-clear">清除筛选</button>'
+    : '在待办里写备注或添加文档后，工作产出会显示在这里';
+  return `<div class="outputs">
+    <div class="panel filters output-filters">
+      <div class="output-picks" role="group" aria-label="产出类别">
+        ${Object.entries(OUTPUT_TYPES).map(([type, label]) => `<button class="output-${type}" data-act="output-filter" data-type="${type}" aria-pressed="${type === ui.dGroup}">${label}<span>${counts[type]}</span></button>`).join('')}
       </div>
-    </div>`).join('') || '<div class="panel empty">还没有产出文档。进行中的任务点 📄+ 添加文档，或在任务里写备注后，会出现在这里</div>'}</div>`;
+      <div class="search">${ICON.search}<input id="dq" aria-label="搜索工作产出" placeholder="搜索待办、原文或文档名…" value="${esc(ui.dq)}">${ui.dq ? `<button data-act="output-clear-query" aria-label="清空搜索">${ICON.x}</button>` : ''}</div>
+      ${ui.dGroup === 'file' ? `<select class="field" aria-label="文档类型" id="dKind"><option value="all">全部文档类型</option>${kinds.map(k => `<option value="${k.k}" ${ui.dKind === k.k ? 'selected' : ''}>${k.label}</option>`).join('')}</select>` : ''}
+    </div>
+    <div class="doc-list">${shown.map(outputCard).join('') || `<div class="panel empty">${empty}</div>`}</div>
+  </div>`;
 }
 
 // 会议卡片：标题行带类型、项目标签；右侧每个文档一个图标按钮（🎤 纪要 / 📄 PRD / ↗ 其他），竖线后是编辑（删除放在编辑窗口里）
@@ -2600,7 +2664,7 @@ function taskHistory(t) {
 }
 function taskNoteView(t) {
   const note = t.note?.trim();
-  return `<h4><i></i>备注<button class="h4-btn" data-act="note-edit" data-id="${esc(t.id)}">${ICON.edit}${note ? '编辑备注' : '写备注'}</button></h4>
+  return `<h4><i></i>${note ? noteClassSelect(t) : '备注'}<button class="h4-btn" data-act="note-edit" data-id="${esc(t.id)}">${ICON.edit}${note ? '编辑备注' : '写备注'}</button></h4>
     ${note ? `<div class="md">${renderMd(note)}</div>` : ''}`;
 }
 function editTaskNote(t) {
@@ -2626,7 +2690,7 @@ function editTaskNote(t) {
     if (!current || current.deletedAt || taskOwner(current) !== current) return alert('待办已变更，请先复制备注再重新打开。');
     if (area.value !== original && area.value !== (current.note || '')) {
       if ((current.note || '') !== original && !confirm('其他地方修改了这条备注，确定用当前内容覆盖吗？')) return;
-      patch(current, { note: area.value });
+      patch(current, noteFields(current, area.value));
     }
     finish(current);
   };
@@ -2656,7 +2720,7 @@ function openTaskDetail(t) {
       ${subList(t, Infinity, true)}<form class="d-add" id="subForm" data-id="${t.id}" autocomplete="off" hidden>${ICON.plus}<input name="text" placeholder="子任务内容，回车添加，Esc 取消"></form></div>
     <div class="d-sec" id="taskNote" data-id="${esc(t.id)}">${taskNoteView(t)}</div>
     ${sec('产出文档', docList(t.docs))}
-    ${sourceTasks(t).map(x => sec('来源待办 · ' + esc(firstLine(x.text)),
+    ${sourceTasks(t).map(x => sec('来源待办 · ' + esc(firstLine(x.text)) + (x.note?.trim() ? noteClassSelect(x) : ''),
       [x.note, ...(x.subs || []).map(s => (s.done ? '✓ ' : '○ ') + s.text)].filter(Boolean).map(s => `<div class="md">${renderMd(s)}</div>`).join('') + docList(x.docs))).join('')}
     ${sec('关联', [parent && `<div class="d-todo" data-act="goto-task" data-id="${parent.id}"><span class="d-todo-text">上一步：${esc(firstLine(parent.text))}</span>${ICON.arrow}</div>`].filter(Boolean).join(''))}
     ${sec('变更记录', `<div class="timeline">${taskHistory(t)}</div>`)}
@@ -2772,7 +2836,7 @@ function editTask(t) {
     if (t.status === 'done' && changed(done, t.doneAt)) { times.doneAt = done; log = retimeLog(log, 'done', done); }
     if (Object.keys(times).length) times.log = log;
     const title = f.get('title').trim() || firstLine(t.text);
-    patch(t, { text: joinTask(title, f.get('body').trim()), project: f.get('project'), due: readDue(f), note: f.get('note'), docs: readDocs($('#dlg form'), title), subs: readSubs($('#dlg form')), ...times });
+    patch(t, { text: joinTask(title, f.get('body').trim()), project: f.get('project'), due: readDue(f), ...noteFields(t, f.get('note')), docs: readDocs($('#dlg form'), title), subs: readSubs($('#dlg form')), ...times });
   });
   wireDocs($('#dlg form'));
   wireSubs($('#dlg form'));
@@ -3185,7 +3249,14 @@ document.addEventListener('click', e => {
       break;
     }
     case 'split-source': splitSource(findTask(id)); break;
-    case 'task-open': openTaskDetail(findTask(id)); break;
+    case 'task-open': {
+      openTaskDetail(findTask(id));
+      // 工作产出里的来源待办可能已合并，直接定位到对应的备注。
+      if (el.closest('.output-card')) {
+        $$('#dlg [data-note-class]').find(s => s.dataset.noteClass === id)?.closest('.d-sec').scrollIntoView({ block: 'nearest' });
+      }
+      break;
+    }
     case 'note-edit': editTaskNote(findTask(id)); break;
     case 'task-edit': editTask(findTask(id)); break;
     case 'task-next': newNextTask(findTask(id)); break;
@@ -3237,7 +3308,17 @@ document.addEventListener('click', e => {
     case 'sub-new': { const f = $('#subForm'); f.hidden = false; $('input', f).focus(); break; }
     case 'sub-del': { e.preventDefault(); const t = findTask(id); setSubs(t, t.subs.filter(x => x.id !== el.dataset.sub)); break; }
     case 'doc-view': openLocalDoc(el.dataset.path); break;
-    case 'doc-clear': Object.assign(ui, { dq: '', dKind: 'all' }); saveUi(); render(); break;
+    case 'output-filter': {
+      ui.dGroup = ui.dGroup === el.dataset.type ? 'all' : el.dataset.type;
+      ui.dKind = 'all';
+      saveUi(); render();
+      const bar = $('.output-filters');
+      $('.output-picks [aria-pressed="true"]', bar).focus({ preventScroll: true });
+      if (bar.getBoundingClientRect().top < $('.topbar').offsetHeight) bar.scrollIntoView({ block: 'start' });
+      break;
+    }
+    case 'output-clear-query': ui.dq = ''; saveUi(); render(); $('#dq').focus({ preventScroll: true }); break;
+    case 'doc-clear': Object.assign(ui, { dq: '', dGroup: 'all', dKind: 'all' }); saveUi(); render(); break;
     case 'meet-clear': Object.assign(ui, { mq: '', mProject: 'all', mType: 'all', mFrom: '', mTo: '' }); saveUi(); render(); break;
   }
 });
@@ -3265,6 +3346,7 @@ document.addEventListener('pointerup', () => {
 
 document.addEventListener('change', e => {
   const el = e.target;
+  if (el.dataset.noteClass) return changeNoteClass(el);
   if (el.dataset.act === 'merge-check') return toggleGroupItem(el);
   if (el.dataset.act === 'sub-toggle') {
     const t = findTask(el.dataset.id);
@@ -3273,15 +3355,18 @@ document.addEventListener('change', e => {
   if (['mProject', 'mFrom', 'mTo', 'dKind'].includes(el.id)) { ui[el.id] = el.value; saveUi(); render(); }
 });
 
-document.addEventListener('input', e => {
-  if (e.target.id === 'mq' || e.target.id === 'dq') {
-    const id = e.target.id;
-    ui[id] = e.target.value; saveUi();
-    const pos = e.target.selectionStart;
-    render();
-    const inp = $('#' + id); inp.focus(); inp.setSelectionRange(pos, pos);
-  }
-});
+// 中文输入法选词期间不重绘，避免替换输入框打断输入。
+function updateListSearch(e) {
+  const { id, value, selectionStart } = e.target;
+  if ((id !== 'mq' && id !== 'dq') || e.isComposing || ui[id] === value) return;
+  ui[id] = value; saveUi();
+  render();
+  const inp = $('#' + id);
+  inp.focus({ preventScroll: true });
+  inp.setSelectionRange(selectionStart, selectionStart);
+}
+document.addEventListener('input', updateListSearch);
+document.addEventListener('compositionend', updateListSearch);
 
 document.addEventListener('submit', e => {
   const f = e.target;
