@@ -54,8 +54,8 @@ const ICON = {
 /* ========== 数据 ========== */
 const LS_DATA = 'wb.data', LS_CFG = 'wb.cfg', LS_UI = 'wb.ui';
 const COLORS = ['#e05a4f', '#f0a032', '#8f62e0', '#3fae74', '#4a83e6', '#6f6a60', '#d4609e', '#2fa8b5'];
-// 常用会议类型；纪要里写了新类型就直接用，下拉和筛选里会自动出现
-const MEETING_TYPES = ['需求讨论', '需求评审', '技术方案评审', '测试方案评审', '业务对接', '抖音周会', 'MOG周会', '产品分享会'];
+// 仅常驻快捷栏的类型，其他类型仍可录入、导入和筛选。
+const QUICK_MEETING_TYPES = ['需求讨论', '需求评审', '技术方案评审', '测试方案评审', '抖音周会', 'MOG周会', '产品分享会'];
 // 会议相关文档：按顺序显示在会议卡片右侧；前后端技术方案合在一份时记为 TDD
 const DOC_KINDS = [
   { k: 'mrd', tag: 'MRD', label: 'MRD / 需求文档' },
@@ -122,7 +122,7 @@ const inScope = x => ui.project === 'all' || x.project === ui.project;
 const liveTasks = () => db.tasks.filter(t => !t.deletedAt && !mergedRoots.has(t.id) && inScope(t));
 const liveMeetings = () => db.meetings.filter(m => !m.deletedAt && inScope(m));
 // 按工作流程排：常用类型 → 以后新加的类型 → 「其他」固定最后
-const meetingTypes = () => [...new Set([...MEETING_TYPES, '周会', ...db.meetings.filter(m => !m.deletedAt && m.type).map(m => m.type), '其他'])]
+const meetingTypes = () => [...new Set([...QUICK_MEETING_TYPES, '业务对接', '周会', ...db.meetings.filter(m => !m.deletedAt && m.type).map(m => m.type), '其他'])]
   .filter(t => t !== '其他周会')
   .sort((a, b) => (a === '其他') - (b === '其他'));
 // 项目名先精确匹配，再看互相包含（如项目叫「XX」，写成「XX项目」也能对上）；对不上就留空，不新建项目
@@ -1825,8 +1825,8 @@ function meetingFields(m = {}, inDialog = false) {
 function meetingFilters() {
   const active = [ui.mq.trim(), ui.mProject !== 'all', ui.mFrom || ui.mTo].filter(Boolean).length;
   const more = [...new Set(db.meetings.filter(m => !m.deletedAt).map(meetingDisplayType))]
-    .filter(t => !MEETING_TYPES.includes(t) && t !== '周会');
-  const quick = ['all', ...MEETING_TYPES];
+    .filter(t => !QUICK_MEETING_TYPES.includes(t) && t !== '周会');
+  const quick = ['all', ...QUICK_MEETING_TYPES];
   // 折叠搜索栏时，仍让选中的自定义类型可见、可取消。
   if (!quick.includes(ui.mType) && (!meetFiltersOpen || !more.includes(ui.mType))) quick.push(ui.mType);
   const pick = type => `<button type="button" class="tag meet-type" data-act="meet-type" data-type="${esc(type)}"

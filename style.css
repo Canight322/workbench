@@ -394,7 +394,7 @@ button.meet-type:focus-visible, .meet-advanced:focus-visible { outline: 2px soli
 @container (max-width: 680px) {
   .meet-quick .meet-picks { width: 100%; gap: 8px 5px; }
   .meet-quick .meet-picks::after { content: ""; order: 1; flex-basis: 100%; margin-block: -4px; }
-  .meet-quick .meet-type:nth-child(n+6) { order: 2; }
+  .meet-quick .meet-type:nth-last-child(-n+4) { order: 2; }
   .meet-quick .meet-type { flex: 1 0 auto; height: 32px; font-size: 12px; padding: 0 3px; }
   .meet-advanced { position: absolute; bottom: -39px; right: 0; font-size: 12px; height: 28px; padding: 0 6px; }
   #meetOptions .search, #meetOptions select { flex-basis: 100%; }
