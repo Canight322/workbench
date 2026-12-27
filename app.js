@@ -55,7 +55,7 @@ const ICON = {
 const LS_DATA = 'wb.data', LS_CFG = 'wb.cfg', LS_UI = 'wb.ui';
 const COLORS = ['#e05a4f', '#f0a032', '#8f62e0', '#3fae74', '#4a83e6', '#6f6a60', '#d4609e', '#2fa8b5'];
 // 常用会议类型；纪要里写了新类型就直接用，下拉和筛选里会自动出现
-const MEETING_TYPES = ['业务对接', '需求讨论', '需求评审', '技术方案评审', '测试方案评审', '周会', '产品分享会'];
+const MEETING_TYPES = ['需求讨论', '需求评审', '技术方案评审', '测试方案评审', '业务对接', '抖音周会', 'MOG周会', '产品分享会'];
 // 会议相关文档：按顺序显示在会议卡片右侧；前后端技术方案合在一份时记为 TDD
 const DOC_KINDS = [
   { k: 'mrd', tag: 'MRD', label: 'MRD / 需求文档' },
@@ -112,6 +112,8 @@ const ui = Object.assign({
   mq: '', mProject: 'all', mType: 'all', mFrom: '', mTo: '',
   dq: '', dKind: 'all',
 }, load(LS_UI, {}));
+// 旧版可能记住了已撤下的周会筛选，避免留下无法取消的筛选条件。
+if (['周会', '其他周会'].includes(ui.mType)) ui.mType = 'all';
 const saveUi = () => store(LS_UI, ui);
 
 const projects = () => db.projects.filter(p => !p.deletedAt).sort((a, b) => a.order - b.order);
@@ -120,7 +122,8 @@ const inScope = x => ui.project === 'all' || x.project === ui.project;
 const liveTasks = () => db.tasks.filter(t => !t.deletedAt && !mergedRoots.has(t.id) && inScope(t));
 const liveMeetings = () => db.meetings.filter(m => !m.deletedAt && inScope(m));
 // 按工作流程排：常用类型 → 以后新加的类型 → 「其他」固定最后
-const meetingTypes = () => [...new Set([...MEETING_TYPES, ...db.meetings.filter(m => !m.deletedAt && m.type).map(m => m.type), '其他'])]
+const meetingTypes = () => [...new Set([...MEETING_TYPES, '周会', ...db.meetings.filter(m => !m.deletedAt && m.type).map(m => m.type), '其他'])]
+  .filter(t => t !== '其他周会')
   .sort((a, b) => (a === '其他') - (b === '其他'));
 // 项目名先精确匹配，再看互相包含（如项目叫「XX」，写成「XX项目」也能对上）；对不上就留空，不新建项目
 function matchProject(name) {
@@ -812,8 +815,22 @@ function meetingParties(m, review) {
     .map(r => r.parties?.[m.id]?.trim()).filter(Boolean));
   return prior.size === 1 ? [...prior][0] : review?.parties?.[m.id] || '';
 }
-function meetingTypeTag(m) {
-  const type = esc(String(m.type || '').trim() || '其他');
+// 只在展示和筛选时细分历史周会，不改动原始类型或写回纪要。
+function meetingDisplayType(m) {
+  const type = String(m.type || '').trim() || '其他';
+  const compact = type.replace(/\s+/g, '').toUpperCase();
+  if (compact === 'MOG周会' || compact === '抖音周会') return compact;
+  const title = m.title || '';
+  if (type !== '周会' && type !== '其他周会' && !(type === '其他' && title.includes('周会'))) return type;
+  const douyin = title.includes('抖音'), mog = /mog/i.test(title);
+  if (douyin !== mog) return douyin ? '抖音周会' : 'MOG周会';
+  return type === '其他周会' ? '周会' : type;
+}
+function meetingTypeTag(m, filterable = false) {
+  const type = esc(meetingDisplayType(m));
+  if (filterable && type !== '周会') {
+    return `<button type="button" class="tag meet-type" data-act="meet-type" data-type="${type}" title="按${type}筛选">${type}</button>`;
+  }
   return `<span class="tag meet-type" data-type="${type}">${type}</span>`;
 }
 function reviewMeetingRow(m, r) {
@@ -1662,11 +1679,12 @@ function monthView(base) {
 }
 
 /* ----- 会议索引 ----- */
+let meetFiltersOpen = false;
 function filteredMeetings() {
   const q = ui.mq.trim().toLowerCase();
   return db.meetings.filter(m => !m.deletedAt)
     .filter(m => (ui.project === 'all' || m.project === ui.project) && (ui.mProject === 'all' || m.project === ui.mProject))
-    .filter(m => ui.mType === 'all' || m.type === ui.mType)
+    .filter(m => ui.mType === 'all' || meetingDisplayType(m) === ui.mType)
     .filter(m => (!ui.mFrom || m.date >= ui.mFrom) && (!ui.mTo || m.date <= ui.mTo))
     .filter(m => !q || [m.title, meetingParties(m), teamSearch(m), m.summary, m.points, m.conclusion, m.myTodos, m.othersTodos, ...(m.docs || []).map(d => d.name)].some(s => (s || '').toLowerCase().includes(q)))
     .sort((a, b) => (b.date + b.start).localeCompare(a.date + a.start));
@@ -1804,6 +1822,33 @@ function meetingFields(m = {}, inDialog = false) {
     <label>他人待办<textarea class="field" name="othersTodos" placeholder="例如：@叙璋 周四前确认结算规则">${esc(m.othersTodos)}</textarea></label>`;
 }
 
+function meetingFilters() {
+  const active = [ui.mq.trim(), ui.mProject !== 'all', ui.mFrom || ui.mTo].filter(Boolean).length;
+  const more = [...new Set(db.meetings.filter(m => !m.deletedAt).map(meetingDisplayType))]
+    .filter(t => !MEETING_TYPES.includes(t) && t !== '周会');
+  const quick = ['all', ...MEETING_TYPES];
+  // 折叠搜索栏时，仍让选中的自定义类型可见、可取消。
+  if (!quick.includes(ui.mType) && (!meetFiltersOpen || !more.includes(ui.mType))) quick.push(ui.mType);
+  const pick = type => `<button type="button" class="tag meet-type" data-act="meet-type" data-type="${esc(type)}"
+      aria-pressed="${ui.mType === type}"><span>${type === 'all' ? '全部' : esc(type)}</span></button>`;
+  return `<section class="panel meet-filters" aria-label="会议筛选">
+    <div class="meet-quick">
+      <div class="meet-picks" role="group" aria-label="会议类型">${quick.map(pick).join('')}</div>
+      <button type="button" class="meet-advanced" data-act="meet-filters" aria-controls="meetOptions" aria-expanded="${meetFiltersOpen}" aria-label="搜索与筛选" title="搜索与筛选">
+        ${ICON.filter}<span>搜索与筛选</span>${active ? `<b>${active}</b>` : ''}${ICON.down}
+      </button>
+    </div>
+    <div id="meetOptions" ${meetFiltersOpen ? '' : 'hidden'}>
+      ${more.length ? `<div class="meet-picks" role="group" aria-label="更多类型">${more.map(pick).join('')}</div>` : ''}
+      <div class="filters">
+        <label class="search">${ICON.search}<input id="mq" aria-label="搜索会议" placeholder="搜索会议名称、参与方、文档名、要点、结论…" value="${esc(ui.mq)}"></label>
+        <select class="field" id="mProject" aria-label="会议项目">${projectOptions(ui.mProject, '全部项目')}</select>
+        <input class="field" type="date" id="mFrom" aria-label="开始日期" value="${esc(ui.mFrom)}"><span class="to">至</span><input class="field" type="date" id="mTo" aria-label="结束日期" value="${esc(ui.mTo)}">
+        <button class="btn sm" data-act="meet-clear">清除筛选</button>
+      </div>
+    </div>
+  </section>`;
+}
 function viewMeetings() {
   const list = filteredMeetings();
   return `
@@ -1818,15 +1863,8 @@ function viewMeetings() {
       <div class="composer-more inline-form" ${ui.meetMore ? '' : 'hidden'}>${meetingFields()}<p class="hint">PRD 等其他文档可以在归档后点 ✎ 编辑添加。</p></div>
     </form>
 
-    <div class="panel filters">
-      <label class="search">${ICON.search}<input id="mq" placeholder="搜索会议名称、参与方、文档名、要点、结论…" value="${esc(ui.mq)}"></label>
-      <select class="field" id="mProject">${projectOptions(ui.mProject, '全部项目')}</select>
-      <select class="field" id="mType"><option value="all">全部类型</option>${meetingTypes().map(t => `<option ${ui.mType === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
-      <input class="field" type="date" id="mFrom" value="${esc(ui.mFrom)}"><span class="to">至</span><input class="field" type="date" id="mTo" value="${esc(ui.mTo)}">
-      ${ui.mq || ui.mProject !== 'all' || ui.mType !== 'all' || ui.mFrom || ui.mTo ? '<button class="btn sm" data-act="meet-clear">清除筛选</button>' : ''}
-    </div>
-
-    <p class="list-meta">共 <span class="mono">${list.length}</span> 场会议</p>
+    ${meetingFilters()}
+    <p class="list-meta" aria-live="polite">共 <span class="mono">${list.length}</span> 场会议</p>
     <div class="meet-list">${list.map(meetCard).join('') || '<div class="panel empty">没有符合条件的会议记录</div>'}</div>`;
 }
 
@@ -1877,7 +1915,7 @@ function meetCard(m) {
   const time = m.start ? ` ${esc(m.start)}${m.end ? '–' + esc(m.end) : ''}` : '';
   return `<div class="card meet-card" id="m-${m.id}" data-act="meet-open" data-id="${m.id}">
     <div class="card-main">
-      <div class="meet-head"><span class="meet-name">${esc(m.title)}</span>${meetingTypeTag(m)}${projectTag(m.project)}</div>
+      <div class="meet-head"><span class="meet-name">${esc(m.title)}</span>${meetingTypeTag(m, true)}${projectTag(m.project)}</div>
       <div class="meet-when">${mdSlash(d)} 周${WEEK[d.getDay()]}${time}${parties ? `　·　<span class="meet-parties">${esc(parties)}</span>` : ''}</div>
       ${m.summary ? `<div class="meet-preview">${esc(m.summary)}</div>` : ''}
     </div>
@@ -3178,6 +3216,20 @@ document.addEventListener('click', e => {
       saveUi(); render(); break;
     }
     case 'meet-import': importClick(e.altKey); break;
+    case 'meet-type': {
+      const type = el.dataset.type;
+      ui.mType = type === ui.mType ? 'all' : type;
+      saveUi(); render();
+      const bar = $('.meet-filters');
+      $('.meet-picks [aria-pressed="true"]', bar)?.focus({ preventScroll: true });
+      if (bar.getBoundingClientRect().top < $('.topbar').offsetHeight) bar.scrollIntoView({ block: 'start' });
+      break;
+    }
+    case 'meet-filters':
+      meetFiltersOpen = !meetFiltersOpen;
+      render();
+      $(meetFiltersOpen ? '#mq' : '.meet-advanced').focus({ preventScroll: true });
+      break;
     case 'meet-edit': editMeeting(findMeet(id)); break;
     case 'meet-del': removeMeeting(findMeet(id)); break;
     case 'meet-todo-new': { const f = $('#meetTodoForm'); f.hidden = false; $('input', f).focus(); break; }
@@ -3218,7 +3270,7 @@ document.addEventListener('change', e => {
     const t = findTask(el.dataset.id);
     return setSubs(t, (t.subs || []).map(x => x.id === el.dataset.sub ? { ...x, done: el.checked } : x));
   }
-  if (['mProject', 'mType', 'mFrom', 'mTo', 'dKind'].includes(el.id)) { ui[el.id] = el.value; saveUi(); render(); }
+  if (['mProject', 'mFrom', 'mTo', 'dKind'].includes(el.id)) { ui[el.id] = el.value; saveUi(); render(); }
 });
 
 document.addEventListener('input', e => {
